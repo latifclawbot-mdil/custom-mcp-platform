@@ -1,0 +1,248 @@
+# Limitations — what this server does not do, and what it does not prove
+
+Written to be read by whoever deploys it. Each item is either a deliberate
+boundary or a gap with a stated reason.
+
+## Implemented operations
+
+Reads (10): `zitadel_whoami`, `zitadel_health`, `zitadel_list_capabilities`,
+`zitadel_list_users`, `zitadel_get_user`, `zitadel_list_user_authorizations`,
+`zitadel_list_applications`, `zitadel_list_organizations`,
+`zitadel_get_default_organization`, `zitadel_list_projects`.
+
+Writes (10, every one approval-gated):
+
+| Operation | ZITADEL call | Notes |
+| --- | --- | --- |
+| `zitadel_create_human_user` | `POST /v2/users/new` (`human`) | sends `sendCode` or `isVerified`; never a password |
+| `zitadel_update_human_profile` | `PATCH /v2/users/{id}` | given/family/display name only |
+| `zitadel_deactivate_user` | `POST /v2/users/{id}/deactivate` | reads before and after |
+| `zitadel_reactivate_user` | `POST /v2/users/{id}/reactivate` | reads before and after |
+| `zitadel_delete_user` | `DELETE /v2/users/{id}` | irreversible; verified by read-back (see below) |
+| `zitadel_create_machine_user` | `POST /v2/users/new` (`machine`) | identity only; no credential |
+| `zitadel_add_machine_secret` | `POST /v2/users/{id}/secret` | returns the client secret **once**; machine users only |
+| `zitadel_create_api_application` | `zitadel.application.v2.ApplicationService/CreateApplication` (Connect) | API app only; client secret returned once with `BASIC` |
+| `zitadel_generate_application_secret` | `…/GenerateClientSecret` (Connect) | rotation; invalidates the previous secret |
+| `zitadel_create_authorization` | `zitadel.authorization.v2.AuthorizationService/CreateAuthorization` (Connect) | role assignment for a user/project |
+
+The M2M provisioning flow is therefore: `create_machine_user` →
+`add_machine_secret` (or manage a key/PAT in the Console) → optional
+`create_api_application` for a client that authenticates to an API →
+`create_authorization` to grant the roles that client/user needs. Each step is a
+separate plan and a separate approval.
+
+## Not implemented — no tool exists, and there is no generic passthrough
+
+- **Organizations**: create, update, deactivate, delete; domains; metadata;
+  organization settings.
+- **Projects / project grants**: any write (reads only).
+- **Applications**: update, delete, activate, deactivate, application keys,
+  OIDC and SAML application creation. Only API application creation and secret
+  rotation are implemented.
+- **Authorizations**: update, deactivate, activate, delete.
+- **Machine users**: keys (`AddKey`/`RemoveKey`/`ListKeys`) and personal access
+  tokens (`AddPersonalAccessToken`/`Remove*`/`List*`). The server never creates
+  or reads a machine key or PAT.
+- **Human authentication material**: set/reset password, email change, phone,
+  MFA (TOTP/U2F/OTP), passkeys, recovery codes, invite codes, IdP links,
+  locking/unlocking, MFA-init-skip.
+- **Instance and policy settings**: any write.
+- **Reads not offered**: audit events, sessions, user metadata, IdP
+  configuration, project grants, authentication factors.
+- **Every delete other than `zitadel_delete_user`** (see `gate.DENIED_OPERATIONS`).
+
+`zitadel_list_capabilities` derives this list from the live registry, so the
+model's answer and this document cannot drift apart silently.
+
+## Endpoint correctness (verified against the target release)
+
+The pinned release is ZITADEL **v4.20.5**. Two REST routes the earlier version of
+this server used do **not exist**: `POST /v2/projects/_search` and
+`POST /v2/users/{id}/grants/_search` return **404** from the instance even
+unauthenticated, while the Connect paths below return **401** (i.e. they exist
+and want a token):
+
+```
+404  POST /v2/projects/_search
+404  POST /v2/users/1/grants/_search
+401  POST /zitadel.project.v2.ProjectService/ListProjects
+401  POST /zitadel.application.v2.ApplicationService/CreateApplication
+401  POST /zitadel.authorization.v2.AuthorizationService/CreateAuthorization
+401  POST /v2/users/1/secret
+401  POST /v2/users/new
+```
+
+Project, application and authorization management are **Connect** services in
+v4: the path is `/<package>.<Service>/<Method>`, JSON bodies use the declared
+field names, and the request must carry `Connect-Protocol-Version: 1`. The
+bodies were taken from the `v4.20.5` protos (see `docs/contract-sources.md`).
+User, organization and settings management remain REST-transcoded under
+`/v2/...`.
+
+What is *not* verified: the request bodies have not been exercised against a
+real instance with a real service account (no credential was available). The
+paths and their existence were verified unauthenticated; the field names come
+from the release's protos.
+
+## Delete verification
+
+`zitadel_delete_user` reports `deleted: true` **only** when both hold:
+
+1. the `DELETE` itself returned a success status (a 403/404/5xx from the delete
+   is reported as `provider_error` with `httpStatus`, and `denied: true` for
+   401/403), and
+2. the follow-up `GET` shows the user gone — either a **404** (`stateAfter:
+   "not_found"`) or `USER_STATE_DELETED`.
+
+A read-back that still shows the user (any other state) raises
+`invalid_request` saying deletion is **not verified**. A read-back error other
+than 404 is reported as that error. The result carries `providerResponse` (the
+DELETE's `details.sequence`, or `{body: "empty"}`) so the caller can see what
+the provider actually answered.
+
+## Provider-returned identifiers
+
+Any id the instance returns that the server would then put into a URL path
+(created user id, application id, authorization id) is validated as a numeric
+ZITADEL id first. A response carrying `"../oauth/v2/token"` is refused as an
+`invalid_request` and no follow-up request is made. The HTTP client also
+allowlists routes: `/v2/…`, `/.well-known/…` and the three
+`zitadel.*.v2.*Service/…` Connect services, with no `.`/`..` segments and no
+query string in the path. There is no `/admin/…` allowlist: no operation uses
+the Admin API, so the prefix was removed rather than left reachable.
+
+## Secrets in responses and logs
+
+`zitadel_add_machine_secret`, `zitadel_create_api_application` (with `BASIC`)
+and `zitadel_generate_application_secret` return a credential that ZITADEL will
+never show again. They are returned **only** in the tool response, flagged
+`secretIsShownOnce: true`, with a `handling` note. They are:
+
+- never written to the audit log (the audit line records
+  `resultNote: "response contained a secret; value not logged"`);
+- never logged: the server logs the operation and nonce prefix only;
+- redacted from the approval plan (`clientSecret`/`secret`/`password` show as
+  `<redacted>`) while still being **bound** by the approval digest.
+
+A caller that loses the response must rotate (`generate_application_secret`) or
+regenerate (`add_machine_secret`) — there is no read-back of a secret.
+
+`AddSecret` has no "keep any existing secret" option in the pinned protos
+(`AddSecretRequest.user_id` only), so calling `zitadel_add_machine_secret` on a
+service account that already has a client secret **overwrites** it and the old
+one stops working. The plan therefore always carries that warning, and the
+result reports `replacedExistingSecret`.
+
+## Approval: what it proves and what it does not
+
+What holds, and is tested:
+
+- The server has **no code path that creates an approval**. It holds only the
+  approver's **public** key. The shared-HMAC mode is removed and refused at
+  startup (`ZITADEL_MCP_APPROVAL=hmac` → refusing to start;
+  `ZITADEL_MCP_APPROVER_SHARED_KEY_FILE` → refused), because with a shared key
+  the server could compute the very signature it verifies.
+- The signer (`zitadel-ops-approve sign`) does **not** accept an opaque digest.
+  It takes `--operation` plus the plan's `arguments` (a file or inline JSON) and
+  recomputes the digest exactly as the server does. If `--digest` is supplied it
+  must match, or nothing is signed. So the signed content is the reviewed plan,
+  not a hash a caller chose.
+- An approval is bound to the operation, the exact argument values (including
+  nested fields and secrets), the instance origin, and a nonce, and expires
+  within a 30–3600 s window.
+- **The approved arguments are the executed arguments.** Dispatch canonicalises
+  arguments once, *before* the digest is taken (`zitadel_ops.arguments`):
+  surrounding **ASCII** whitespace is trimmed at every depth, and a list argument given
+  as `"a, b"` becomes `["a", "b"]`. The plan prints that canonical form, the
+  digest binds it, and the handler receives that same mapping. Two inputs that
+  would execute identically therefore share one digest; the signer canonicalises
+  the same way before hashing. Shapes that cannot be canonicalised
+  unambiguously (empty, repeated or non-string list items, control characters)
+  are refused as `invalid_request` **before** the nonce is consumed and with
+  zero provider calls. Canonicalisation never changes meaning (no case folding).
+  - Unicode whitespace (`U+00A0`, `U+2007`, `U+3000`, …) is **not** trimmed: it
+    is content in a name, and silently deleting it would plan and execute a
+    different name from the one written. A value that is empty after ASCII
+    trimming (`"   "`) is refused, never dropped — including a *required* one,
+    which can therefore never reach a plan as blank.
+  - Newlines, carriage returns, an inner tab, `U+0085 U+2028 U+2029`, other C0
+    controls, DEL/C1 and U+FEFF are refused everywhere: they can make the
+    line-oriented plan render as lines that are not the argument.
+- **A call the handler would refuse is refused before it is approved.** After
+  canonicalisation, dispatch applies the handler's own value rules
+  (`operations.validate_arguments` / `arguments.validate`: numeric ids, real
+  booleans, role-key charset, required values non-empty) and refuses
+  `invalid_request` — the error names the offending `field`, never its value.
+  This happens before the plan, the digest and the nonce, so a typo **spends
+  no approval**: the same approval still runs the corrected call. The signer
+  (`zitadel-ops-approve sign`) applies the same rules, so an approval is never
+  minted for a call the server would refuse; the handler still revalidates
+  what it sends.
+- **Single use is durable.** The nonce is consumed in
+  `ZITADEL_MCP_APPROVAL_STORE_DIR` under an exclusive `flock`, written and
+  fsynced before the write executes. Tested: 8 concurrent threads → 1 success;
+  4 concurrent processes → 1 success; replay after a **server restart** in the
+  same store → refused; two concurrent calls with one approval → one executes.
+  If the store cannot record the nonce, the write is refused
+  (`approval_store_unavailable`) — fail closed. In `apply` mode the server
+  refuses to start without a store.
+- Any of: missing approval, wrong digest, changed argument, wrong instance,
+  untrusted issuer, forged signature, a field edited after signing, expired,
+  future-dated, over-long window, replayed nonce, or a non-ASCII field →
+  refused and **audited**, with **zero** requests sent to ZITADEL.
+
+What it does **not** prove:
+
+- **That a human decided.** The signature proves the holder of the approver
+  private key signed these arguments for this origin. Whether a person reviewed
+  the plan before running `sign` is the approver workflow's responsibility — a
+  ticket, a two-person rule, a terminal prompt. If the same agent that proposes
+  a write can also run `zitadel-ops-approve sign`, the gate is still only
+  two-step. Deployment must keep the private key off the MCP host **and** out of
+  whatever process the calling agent can drive.
+- **That the pressure is on the right key.** Nothing here enforces that the
+  human approval happened; it enforces that a signature exists for the exact
+  call. Do not describe this as "human approval established" unless the signer
+  key is isolated from the agent's reach.
+- **Caller identity.** Every HTTP caller shares one bearer token. Per-tool
+  permissions (which tool a gateway exposes to which caller) are the gateway's
+  job; the server treats every authenticated caller alike. Per-tool permissions
+  at the gateway (LiteLLM's per-agent MCP tool allow-list) are the intended place
+  to limit *which* tools a given agent can call. That limits exposure, not the
+  approval requirement: the approval is what decides *whether* a write executes.
+- **Durable store scope.** The replay store is single-use only if every replica
+  and every restart sees the same directory. A container-local temp directory
+  gives per-process protection again; `docs/deployment.md` makes the shared
+  volume a deployment requirement, and the server logs the directory it used.
+- **`dry_run` is not required.** A caller holding a valid approval may submit it
+  directly; the plan is a convenience and the approval's input, not server state.
+
+## Transport and credential posture
+
+- The HTTP endpoint uses the shared platform transport: one bearer token, no
+  OAuth, no per-caller identity, TLS terminated by the platform proxy. Its token
+  must come from `MCP_HTTP_AUTH_TOKEN_FILE` in containers.
+- The outbound client ignores `HTTP(S)_PROXY`/`NO_PROXY` deliberately, so no
+  environment-configured proxy can see the assertion or token.
+- Redirects are never followed (a 3xx is an error), responses are size-bounded
+  (4 MiB), and error text is sanitized: JWT-shaped strings, PEM blocks, emails
+  and control characters are removed before text reaches a model.
+- TLS trust is the system store, or exactly the bundle in `ZITADEL_CA_BUNDLE`.
+- `initialize` and `tools/list` contact no upstream; the token is fetched on the
+  first tool call.
+
+## Testing and evidence limits
+
+- Everything was verified against a **fake** instance that serves real HTTPS,
+  verifies the real RS256 assertion, serves the Connect paths with the
+  `Connect-Protocol-Version` check, and returns 404 for the two removed REST
+  routes. It is not ZITADEL: request-shape correctness rests on
+  `docs/contract-sources.md`.
+- No credential was ever read from a real instance and no real write was sent.
+  The unauthenticated status probes above are the only contact with the real
+  host, and they carried no credential.
+- A review Docker image was built on a remote Docker host and its MCP handshake
+  and read-only catalog were exercised offline with a synthetic key. Production
+  deployment and real-credential operation remain unverified.
+- Not exercised at scale: huge pages, or a long-running process across token
+  expiry races.

@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "zitadel-ops-mcp"
+version = "0.1.0"
+description = "Read/write, human-approval-gated MCP server for a self-hosted ZITADEL instance"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+  "mcp==2.3.0",
+  "httpx==0.28.1",
+  "cryptography==50.0.2",
+]
+
+[project.optional-dependencies]
+test = [
+  "pytest>=8",
+  "pytest-asyncio>=0.23",
+]
+
+[project.scripts]
+zitadel-ops-approve = "zitadel_ops.approve_cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

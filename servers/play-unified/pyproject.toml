@@ -1,0 +1,37 @@
+[project]
+name = "play-unified-mcp"
+version = "0.1.0"
+description = "Unified Google Play Console (Android Publisher API v3) read + non-financial write MCP server"
+requires-python = ">=3.11"
+# Exact pins mirroring both predecessor servers so the three trees cannot drift.
+dependencies = [
+    "mcp==2.3.0",
+    "google-auth==2.55.1",
+    "httpx==0.28.1",
+    "requests==2.32.5",
+    # The shared Streamable HTTP transport is a workspace package, used only by
+    # the optional HTTP entry point. It is listed so an install fails loudly
+    # rather than silently omitting that entry point.
+    "mcp-http-transport",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest==8.4.2",
+    "pytest-asyncio==1.1.0",
+    "pytest-timeout==2.4.0",
+]
+
+[project.scripts]
+play-unified-mcp = "play_unified.server:main"
+play-unified-mcp-http = "play_unified.http_main:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.uv.sources]
+mcp-http-transport = { path = "../../packages/mcp_http_transport", editable = true }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/play_unified"]

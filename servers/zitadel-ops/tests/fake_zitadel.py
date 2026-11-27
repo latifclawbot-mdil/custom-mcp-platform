@@ -1,0 +1,733 @@
+"""A fake ZITADEL instance for tests: real HTTPS, real JWT verification.
+
+What makes this a meaningful fake rather than a stub:
+
+* It generates an RSA key pair at startup and hands the service account the
+  private half in ZITADEL's key-file format. It then verifies the RS256
+  assertion's signature against the public half, plus ``iss``/``sub``/``aud``/
+  ``iat``/``exp``. An assertion that is not correctly signed yields ``400
+  invalid_grant`` exactly as ZITADEL would.
+* It is served over TLS on loopback with a throwaway self-signed certificate,
+  so the real code path (``https://`` only, no redirects, no proxy) runs.
+* It records every request so tests can assert what was — and was not — sent:
+  no duplicate creates on refusal, no body containing a password, no request at
+  all for a write that was not approved.
+* It implements the *subset* of the ZITADEL v2 contracts this server uses, with
+  ZITADEL-shaped response bodies (``id``, ``result``, ``details``), so a wrong
+  response field would fail a test rather than pass silently.
+* Project, application and authorization management are Connect services in
+  ZITADEL v4 (``/<package>.<Service>/<Method>`` with
+  ``Connect-Protocol-Version: 1``), not REST ``/v2/.../_search`` routes. The
+  fake serves those Connect paths and returns 404 for the two REST guesses the
+  server must not use, exactly as the real instance does.
+"""
+
+from __future__ import annotations
+
+import base64
+import datetime as _dt
+import json
+import ssl
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlsplit
+
+__all__ = ["FakeZitadel", "make_key_pair"]
+
+_DAY_BASE = _dt.datetime(2026, 1, 1, tzinfo=_dt.timezone.utc)
+_DAY_FMT = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def _fmt(when: _dt.datetime) -> str:
+    return when.strftime(_DAY_FMT)
+
+
+def make_key_pair(key_size: int = 2048) -> tuple[str, str]:
+    """Return ``(private_pem, public_pem)`` for a fresh RSA key."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=key_size)
+    private_pem = key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode()
+    public_pem = (
+        key.public_key()
+        .public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+        .decode()
+    )
+    return private_pem, public_pem
+
+
+def _b64d(part: str) -> bytes:
+    return base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))
+
+
+def _user_epoch(seq: int) -> _dt.datetime:
+    return _DAY_BASE + _dt.timedelta(seconds=seq * 2)
+
+
+class _State:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.requests: list[dict[str, Any]] = []
+        self.tokens: list[dict[str, Any]] = []
+        self.token_validity: float = 3600.0
+        self.fail_writes_after_send = False
+        self.reject_assertion = False
+        # Delete behaviour knobs: the real instance returns 200 then either a
+        # 404 or a USER_STATE_DELETED read model, and can refuse with 403.
+        self.delete_status: int | None = None
+        self.delete_readback: str = "state"  # "state" | "404" | "403" | "500" | "active"
+        self.users: dict[str, dict[str, Any]] = {
+            "200000000000000001": {
+                "userId": "200000000000000001",
+                "state": "USER_STATE_ACTIVE",
+                "username": "svc-ops-bot",
+                "machine": {"name": "svc-ops-bot", "description": "MCP service account", "hasSecret": False},
+                "details": {
+                    "sequence": 1,
+                    "resourceOwner": "100000000000000001",
+                    "creationDate": _fmt(_user_epoch(1)),
+                    "changeDate": _fmt(_user_epoch(2)),
+                },
+            },
+            "200000000000000002": {
+                "userId": "200000000000000002",
+                "state": "USER_STATE_ACTIVE",
+                "username": "ada@example.test",
+                "human": {
+                    "profile": {"givenName": "Ada", "familyName": "Lovelace", "displayName": "Ada Lovelace"},
+                    "email": {"email": "ada@example.test", "isVerified": True},
+                    "preferredLoginName": "ada@example.test",
+                },
+                "details": {
+                    "sequence": 5,
+                    "resourceOwner": "100000000000000001",
+                    "creationDate": _fmt(_user_epoch(5)),
+                    "changeDate": _fmt(_user_epoch(6)),
+                },
+            },
+            "200000000000000003": {
+                "userId": "200000000000000003",
+                "state": "USER_STATE_INACTIVE",
+                "username": "ex@example.test",
+                "human": {
+                    "profile": {"givenName": "Ex", "familyName": "Employee"},
+                    "email": {"email": "ex@example.test", "isVerified": True},
+                },
+                "details": {"sequence": 7, "resourceOwner": "100000000000000001"},
+            },
+        }
+        self.orgs = [
+            {"id": "100000000000000001", "name": "DefaultOrg", "state": "ORGANIZATION_STATE_ACTIVE", "primaryDomain": "example.test"},
+            {"id": "100000000000000002", "name": "SecondOrg", "state": "ORGANIZATION_STATE_ACTIVE", "primaryDomain": "second.test"},
+        ]
+        self.projects = [
+            {
+                "projectId": "300000000000000001",
+                "organizationId": "100000000000000001",
+                "name": "zitadel-api",
+                "state": "PROJECT_STATE_ACTIVE",
+                "projectRoleAssertion": False,
+                "authorizationRequired": False,
+            }
+        ]
+        self.applications: dict[str, dict[str, Any]] = {}
+        self.authorizations: list[dict[str, Any]] = []
+        #: Every client secret the fake has issued, so a test can assert none
+        #: of them reached a log or an audit line.
+        self.secrets: list[str] = []
+        self.next_seq = 10
+
+
+def _make_handler(state: _State, service_user_id: str, public_keys: dict[str, str], origin_holder: dict[str, str]):
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import padding
+
+    def verify_assertion(assertion: str) -> tuple[bool, str]:
+        try:
+            header_b64, claims_b64, sig_b64 = assertion.split(".")
+            header = json.loads(_b64d(header_b64))
+            claims = json.loads(_b64d(claims_b64))
+            signature = _b64d(sig_b64)
+        except (ValueError, KeyError):
+            return False, "malformed assertion"
+        if header.get("alg") != "RS256":
+            return False, "unsupported alg"
+        pem = public_keys.get(str(header.get("kid")))
+        if pem is None:
+            return False, "unknown kid"
+        public = serialization.load_pem_public_key(pem.encode())
+        try:
+            public.verify(signature, f"{header_b64}.{claims_b64}".encode(), padding.PKCS1v15(), hashes.SHA256())
+        except InvalidSignature:
+            return False, "bad signature"
+        origin = origin_holder["origin"]
+        if claims.get("iss") != service_user_id or claims.get("sub") != service_user_id:
+            return False, "iss/sub mismatch"
+        if str(claims.get("aud", "")).rstrip("/") != origin:
+            return False, "aud mismatch"
+        now = int(time.time())
+        if not isinstance(claims.get("iat"), int) or claims["iat"] > now + 120:
+            return False, "iat invalid"
+        if not isinstance(claims.get("exp"), int) or claims["exp"] <= now:
+            return False, "expired"
+        return True, ""
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args: Any) -> None:  # keep test output clean
+            return
+
+        # -- helpers -----------------------------------------------------
+        def _body(self) -> bytes:
+            length = int(self.headers.get("Content-Length") or 0)
+            return self.rfile.read(length) if length else b""
+
+        def _json(self, status: int, payload: Any, headers: dict[str, str] | None = None) -> None:
+            raw = json.dumps(payload).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            for key, value in (headers or {}).items():
+                self.send_header(key, value)
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _empty(self, status: int = 204) -> None:
+            self.send_response(status)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def _record(self, body: bytes) -> bool:
+            with state.lock:
+                state.requests.append(
+                    {
+                        "method": self.command,
+                        "path": self.path,
+                        "headers": {k.lower(): v for k, v in self.headers.items()},
+                        "body": body.decode("utf-8", "replace"),
+                    }
+                )
+            return True
+
+        def _authorized(self) -> bool:
+            header = self.headers.get("Authorization") or ""
+            with state.lock:
+                token = state.tokens[-1]["value"] if state.tokens else ""
+            return header == f"Bearer {token}"
+
+        def _reject_unauthorized(self) -> bool:
+            if self._authorized():
+                return False
+            self._json(401, {"code": 16, "message": "unauthenticated"})
+            return True
+
+        # -- verbs -------------------------------------------------------
+        def do_GET(self) -> None:  # noqa: N802
+            body = self._body()
+            self._record(body)
+            path = urlsplit(self.path).path
+            if path == "/.well-known/openid-configuration":
+                self._json(
+                    200,
+                    {
+                        "issuer": origin_holder["origin"],
+                        "authorization_endpoint": f"{origin_holder['origin']}/oauth/v2/authorize",
+                        "token_endpoint": f"{origin_holder['origin']}/oauth/v2/token",
+                    },
+                )
+                return
+            if self._reject_unauthorized():
+                return
+            if path == "/v2/settings":
+                self._json(200, {"defaultOrganizationId": "100000000000000001", "defaultLanguage": "en"})
+                return
+            prefix = "/v2/users/"
+            if path.startswith(prefix):
+                user_id = path[len(prefix):]
+                with state.lock:
+                    user = state.users.get(user_id)
+                    deleted = user is not None and user.get("state") == "USER_STATE_DELETED"
+                    mode = state.delete_readback if deleted else "state"
+                if mode == "404":
+                    self._json(404, {"code": 5, "message": "User could not be found"})
+                    return
+                if mode == "403":
+                    self._json(403, {"code": 7, "message": "permission denied"})
+                    return
+                if mode == "500":
+                    self._json(500, {"code": 13, "message": "internal"})
+                    return
+                if mode == "active" and deleted and user is not None:
+                    # A stale read model: the delete was accepted but the user
+                    # still reads as active. Must NOT be reported as deleted.
+                    self._json(200, {"user": {**user, "state": "USER_STATE_ACTIVE"}})
+                    return
+                if user is None:
+                    self._json(404, {"code": 5, "message": "User could not be found"})
+                    return
+                self._json(200, {"user": user})
+                return
+            self._json(404, {"code": 5, "message": "not found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            body = self._body()
+            self._record(body)
+            path = urlsplit(self.path).path
+            if path == "/oauth/v2/token":
+                self._token(body)
+                return
+            if self._reject_unauthorized():
+                return
+            if path == "/v2/users":
+                self._list_users(body)
+                return
+            if path == "/v2/users/new":
+                self._create_user(body)
+                return
+            if path == "/v2/organizations/_search":
+                with state.lock:
+                    orgs = list(state.orgs)
+                self._json(200, {"details": {"totalResult": len(orgs)}, "result": orgs})
+                return
+            # -- Connect services (ZITADEL v4) ---------------------------
+            if path.startswith("/zitadel."):
+                if (self.headers.get("Connect-Protocol-Version") or "") != "1":
+                    self._json(400, {"code": "invalid_argument", "message": "Connect-Protocol-Version: 1 required"})
+                    return
+                self._connect_post(path, body)
+                return
+            if path.startswith("/v2/users/") and path.endswith("/deactivate"):
+                self._set_state(path[len("/v2/users/"):-len("/deactivate")], "USER_STATE_INACTIVE")
+                return
+            if path.startswith("/v2/users/") and path.endswith("/reactivate"):
+                self._set_state(path[len("/v2/users/"):-len("/reactivate")], "USER_STATE_ACTIVE")
+                return
+            if path.startswith("/v2/users/") and path.endswith("/secret"):
+                self._add_machine_secret(path[len("/v2/users/"):-len("/secret")])
+                return
+            self._json(404, {"code": 5, "message": "not found"})
+
+        def do_PATCH(self) -> None:  # noqa: N802
+            body = self._body()
+            self._record(body)
+            if self._reject_unauthorized():
+                return
+            path = urlsplit(self.path).path
+            if path.startswith("/v2/users/"):
+                user_id = path[len("/v2/users/"):]
+                try:
+                    payload = json.loads(body)
+                except ValueError:
+                    self._json(400, {"code": 3, "message": "invalid body"})
+                    return
+                with state.lock:
+                    user = state.users.get(user_id)
+                    if user is not None:
+                        profile = ((payload.get("human") or {}).get("profile")) or {}
+                        user.setdefault("human", {}).setdefault("profile", {}).update(profile)
+                self._json(200, {"details": {"sequence": 11, "resourceOwner": "100000000000000001"}})
+                return
+            self._json(404, {"code": 5, "message": "not found"})
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            body = self._body()
+            self._record(body)
+            if self._reject_unauthorized():
+                return
+            path = urlsplit(self.path).path
+            if path.startswith("/v2/users/"):
+                user_id = path[len("/v2/users/"):]
+                with state.lock:
+                    if state.delete_status is not None:
+                        status = state.delete_status
+                    else:
+                        status = None
+                    user = state.users.get(user_id)
+                    if status is None and user is not None:
+                        user["state"] = "USER_STATE_DELETED"
+                if status is not None:
+                    self._json(status, {"code": 7 if status == 403 else 5, "message": "refused" if status == 403 else "not found"})
+                    return
+                self._empty()
+                return
+            self._json(404, {"code": 5, "message": "not found"})
+
+        # -- Connect services --------------------------------------------
+        def _connect_post(self, path: str, body: bytes) -> None:
+            try:
+                payload = json.loads(body or b"{}")
+            except ValueError:
+                self._json(400, {"code": "invalid_argument", "message": "invalid JSON"})
+                return
+            if path == "/zitadel.project.v2.ProjectService/ListProjects":
+                with state.lock:
+                    projects = list(state.projects)
+                filters = payload.get("filters") or []
+                for flt in filters:
+                    org = (flt.get("organizationIdFilter") or {}).get("organizationId")
+                    if org:
+                        projects = [p for p in projects if p["organizationId"] == org]
+                limit = int((payload.get("pagination") or {}).get("limit") or 100)
+                self._json(200, {"pagination": {"totalResult": len(projects), "appliedLimit": limit}, "projects": projects[:limit]})
+                return
+            if path == "/zitadel.application.v2.ApplicationService/ListApplications":
+                with state.lock:
+                    apps = list(state.applications.values())
+                for flt in payload.get("filters") or []:
+                    project_id = (flt.get("projectIdFilter") or {}).get("projectId")
+                    if project_id:
+                        apps = [a for a in apps if a["projectId"] == project_id]
+                limit = int((payload.get("pagination") or {}).get("limit") or 100)
+                self._json(200, {"pagination": {"totalResult": len(apps), "appliedLimit": limit}, "applications": apps[:limit]})
+                return
+            if path == "/zitadel.application.v2.ApplicationService/CreateApplication":
+                self._create_application(payload)
+                return
+            if path == "/zitadel.application.v2.ApplicationService/GetApplication":
+                with state.lock:
+                    app = state.applications.get(str(payload.get("applicationId")))
+                if app is None:
+                    self._json(404, {"code": "not_found", "message": "application not found"})
+                    return
+                self._json(200, {"application": app})
+                return
+            if path == "/zitadel.application.v2.ApplicationService/GenerateClientSecret":
+                self._generate_application_secret(payload)
+                return
+            if path == "/zitadel.authorization.v2.AuthorizationService/CreateAuthorization":
+                self._create_authorization(payload)
+                return
+            if path == "/zitadel.authorization.v2.AuthorizationService/ListAuthorizations":
+                with state.lock:
+                    grants = list(state.authorizations)
+                for flt in payload.get("filters") or []:
+                    ids = (flt.get("inUserIds") or {}).get("ids")
+                    if ids:
+                        grants = [g for g in grants if g["user"]["id"] in ids]
+                limit = int((payload.get("pagination") or {}).get("limit") or 100)
+                self._json(200, {"pagination": {"totalResult": len(grants), "appliedLimit": limit}, "authorizations": grants[:limit]})
+                return
+            self._json(404, {"code": "not_found", "message": "unknown Connect method"})
+
+        # -- endpoints ---------------------------------------------------
+        def _token(self, body: bytes) -> None:
+            form = parse_qs(body.decode())
+            if form.get("grant_type", [""])[0] != "urn:ietf:params:oauth:grant-type:jwt-bearer":
+                self._json(400, {"error": "unsupported_grant_type"})
+                return
+            if state.reject_assertion:
+                self._json(400, {"error": "invalid_grant", "error_description": "assertion rejected"})
+                return
+            ok, reason = verify_assertion(form.get("assertion", [""])[0])
+            if not ok:
+                self._json(400, {"error": "invalid_grant", "error_description": reason})
+                return
+            value = "fake-access-token-" + base64.urlsafe_b64encode(str(time.time_ns()).encode()).decode()
+            with state.lock:
+                state.tokens.append({"value": value, "scope": form.get("scope", [""])[0]})
+            self._json(
+                200,
+                {"access_token": value, "token_type": "Bearer", "expires_in": int(state.token_validity), "scope": form.get("scope", [""])[0]},
+                headers={"Cache-Control": "no-store"},
+            )
+
+        def _list_users(self, body: bytes) -> None:
+            try:
+                payload = json.loads(body or b"{}")
+            except ValueError:
+                self._json(400, {"code": 3, "message": "invalid body"})
+                return
+            with state.lock:
+                users = list(state.users.values())
+            queries = payload.get("queries") or []
+            for query in queries:
+                if "emailQuery" in query:
+                    needle = query["emailQuery"]["emailAddress"].lower()
+                    users = [u for u in users if str(((u.get("human") or {}).get("email") or {}).get("email", "")).lower() == needle]
+                if "stateQuery" in query:
+                    users = [u for u in users if u.get("state") == query["stateQuery"]["state"]]
+                if "organizationIdQuery" in query:
+                    org = query["organizationIdQuery"]["organizationId"]
+                    users = [u for u in users if (u.get("details") or {}).get("resourceOwner") == org]
+            limit = int(((payload.get("query") or {}).get("limit")) or 100)
+            page = users[:limit]
+            self._json(200, {"details": {"totalResult": len(users)}, "result": page})
+
+        def _create_user(self, body: bytes) -> None:
+            try:
+                payload = json.loads(body or b"{}")
+            except ValueError:
+                self._json(400, {"code": 3, "message": "invalid body"})
+                return
+            machine = payload.get("machine")
+            if isinstance(machine, dict):
+                if not machine.get("name"):
+                    self._json(400, {"code": 3, "message": "machine.name is required"})
+                    return
+                with state.lock:
+                    seq = state.next_seq
+                    state.next_seq += 1
+                    user_id = f"20000000000{seq:07d}"
+                    state.users[user_id] = {
+                        "userId": user_id,
+                        "state": "USER_STATE_ACTIVE",
+                        "username": payload.get("username") or user_id,
+                        "machine": {
+                            "name": machine["name"],
+                            "description": machine.get("description"),
+                            "hasSecret": False,
+                            "accessTokenType": machine.get("accessTokenType") or "ACCESS_TOKEN_TYPE_BEARER",
+                        },
+                        "details": {
+                            "sequence": seq,
+                            "resourceOwner": payload.get("organizationId") or "100000000000000001",
+                            "creationDate": _fmt(_user_epoch(seq)),
+                        },
+                    }
+                self._json(200, {"id": user_id, "creationDate": _fmt(_user_epoch(seq))})
+                return
+            human = payload.get("human")
+            if not isinstance(human, dict) or "profile" not in human or "email" not in human:
+                self._json(400, {"code": 3, "message": "human profile and email are required"})
+                return
+            if "password" in human:
+                # This server must never send a password; prove it would be seen.
+                self._json(400, {"code": 3, "message": "password is not accepted by the fake"})
+                return
+            with state.lock:
+                seq = state.next_seq
+                state.next_seq += 1
+                user_id = f"20000000000{seq:07d}"
+                users = [u for u in state.users.values() if str(((u.get("human") or {}).get("email") or {}).get("email", "")).lower() == human["email"]["email"].lower()]
+                if users:
+                    self._json(409, {"code": 6, "message": "User already exists"})
+                    return
+                state.users[user_id] = {
+                    "userId": user_id,
+                    "state": "USER_STATE_INITIAL",
+                    "username": payload.get("username") or human["email"]["email"],
+                    "human": {
+                        "profile": human["profile"],
+                        "email": {"email": human["email"]["email"], "isVerified": bool(human["email"].get("isVerified"))},
+                        "preferredLoginName": human["email"]["email"],
+                    },
+                    "details": {
+                        "sequence": seq,
+                        "resourceOwner": payload.get("organizationId") or "100000000000000001",
+                        "creationDate": _fmt(_user_epoch(seq)),
+                    },
+                }
+            self._json(200, {"id": user_id, "creationDate": _fmt(_user_epoch(seq))})
+
+        def _set_state(self, user_id: str, new_state: str) -> None:
+            with state.lock:
+                user = state.users.get(user_id)
+                if user is None:
+                    self._json(404, {"code": 5, "message": "User could not be found"})
+                    return
+                if user["state"] == new_state:
+                    self._json(400, {"code": 9, "message": f"user is already {new_state}"})
+                    return
+                user["state"] = new_state
+            self._json(200, {"details": {"sequence": 12, "resourceOwner": "100000000000000001"}})
+
+        def _add_machine_secret(self, user_id: str) -> None:
+            with state.lock:
+                user = state.users.get(user_id)
+                if user is None:
+                    self._json(404, {"code": 5, "message": "User could not be found"})
+                    return
+                if not user.get("machine"):
+                    self._json(400, {"code": 9, "message": "user is not a machine user"})
+                    return
+                secret = "secret-" + base64.urlsafe_b64encode(str(time.time_ns()).encode()).decode().rstrip("=")
+                state.secrets.append(secret)
+                user["machine"]["hasSecret"] = True
+            self._json(200, {"creationDate": _fmt(_user_epoch(20)), "clientSecret": secret})
+
+        def _create_application(self, payload: dict[str, Any]) -> None:
+            project_id = payload.get("projectId")
+            name = payload.get("name")
+            api = payload.get("apiConfiguration")
+            if not project_id or not name or not isinstance(api, dict):
+                self._json(400, {"code": "invalid_argument", "message": "projectId, name and apiConfiguration are required"})
+                return
+            with state.lock:
+                if not any(p["projectId"] == project_id for p in state.projects):
+                    self._json(404, {"code": "not_found", "message": "project not found"})
+                    return
+                seq = state.next_seq
+                state.next_seq += 1
+                application_id = f"50000000000{seq:07d}"
+                client_id = f"{application_id}@ZITADEL"
+                method = api.get("authMethodType") or "API_AUTH_METHOD_TYPE_BASIC"
+                client_secret = ""
+                if method == "API_AUTH_METHOD_TYPE_BASIC":
+                    client_secret = "app-secret-" + base64.urlsafe_b64encode(str(time.time_ns()).encode()).decode().rstrip("=")
+                    state.secrets.append(client_secret)
+                state.applications[application_id] = {
+                    "applicationId": application_id,
+                    "projectId": project_id,
+                    "name": name,
+                    "state": "APPLICATION_STATE_ACTIVE",
+                    "apiConfiguration": {"clientId": client_id, "authMethodType": method},
+                }
+            response: dict[str, Any] = {
+                "applicationId": application_id,
+                "creationDate": _fmt(_user_epoch(seq)),
+                "apiConfiguration": {"clientId": client_id},
+            }
+            if client_secret:
+                response["apiConfiguration"]["clientSecret"] = client_secret
+            self._json(200, response)
+
+        def _generate_application_secret(self, payload: dict[str, Any]) -> None:
+            application_id = payload.get("applicationId")
+            project_id = payload.get("projectId")
+            with state.lock:
+                app = state.applications.get(str(application_id))
+                if app is None or app["projectId"] != project_id:
+                    self._json(404, {"code": "not_found", "message": "application not found"})
+                    return
+                secret = "app-secret-" + base64.urlsafe_b64encode(str(time.time_ns()).encode()).decode().rstrip("=")
+                state.secrets.append(secret)
+            self._json(200, {"clientSecret": secret, "creationDate": _fmt(_user_epoch(21))})
+
+        def _create_authorization(self, payload: dict[str, Any]) -> None:
+            required = ("userId", "projectId", "organizationId", "roleKeys")
+            if any(not payload.get(key) for key in required):
+                self._json(400, {"code": "invalid_argument", "message": "userId, projectId, organizationId and roleKeys are required"})
+                return
+            with state.lock:
+                seq = state.next_seq
+                state.next_seq += 1
+                grant = {
+                    "id": f"60000000000{seq:07d}",
+                    "creationDate": _fmt(_user_epoch(seq)),
+                    "project": {"id": payload["projectId"], "name": "zitadel-api", "organizationId": payload["organizationId"]},
+                    "organization": {"id": payload["organizationId"], "name": "DefaultOrg"},
+                    "user": {"id": payload["userId"], "preferredLoginName": payload["userId"], "displayName": "svc"},
+                    "state": "STATE_ACTIVE",
+                    "roles": [{"key": key, "displayName": key, "group": ""} for key in payload["roleKeys"]],
+                }
+                state.authorizations.append(grant)
+            self._json(200, {"id": grant["id"], "creationDate": grant["creationDate"]})
+
+    return Handler
+
+
+class FakeZitadel:
+    """Run the fake on an ephemeral loopback HTTPS port."""
+
+    def __init__(self, *, service_user_id: str, key_id: str) -> None:
+        self.state = _State()
+        self.service_user_id = service_user_id
+        self.key_id = key_id
+        private_pem, public_pem = make_key_pair()
+        self.private_pem = private_pem
+        self._origin: dict[str, str] = {}
+        handler = _make_handler(self.state, service_user_id, {key_id: public_pem}, self._origin)
+        self._tmp = tempfile.TemporaryDirectory()
+        cert_path, key_path = self._make_cert()
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert_path, key_path)
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.server.daemon_threads = True
+        self.server.socket = context.wrap_socket(self.server.socket, server_side=True)
+        self.port = self.server.server_address[1]
+        self.origin = f"https://127.0.0.1:{self.port}"
+        self._origin["origin"] = self.origin
+        self._thread: threading.Thread | None = None
+
+    def _make_cert(self) -> tuple[str, str]:
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        from cryptography.x509.oid import NameOID
+
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
+        now = _dt.datetime.now(_dt.timezone.utc)
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - _dt.timedelta(minutes=5))
+            .not_valid_after(now + _dt.timedelta(hours=1))
+            .add_extension(x509.SubjectAlternativeName([x509.IPAddress(__import__("ipaddress").ip_address("127.0.0.1"))]), critical=False)
+            .sign(key, hashes.SHA256())
+        )
+        base = Path(self._tmp.name)
+        cert_path = base / "cert.pem"
+        key_path = base / "key.pem"
+        cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+        key_path.write_bytes(
+            key.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            )
+        )
+        key_path.chmod(0o600)
+        return str(cert_path), str(key_path)
+
+    def key_file(self, directory: Path) -> Path:
+        """Write the service-account key file exactly as ZITADEL's Console does."""
+        path = directory / "service-account.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "type": "serviceaccount",
+                    "keyId": self.key_id,
+                    "key": self.private_pem,
+                    "userId": self.service_user_id,
+                }
+            )
+        )
+        path.chmod(0o600)
+        return path
+
+    @property
+    def ca_bundle(self) -> str:
+        return str(Path(self._tmp.name) / "cert.pem")
+
+    def start(self) -> "FakeZitadel":
+        self._thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self._tmp.cleanup()
+
+    def requests(self, *, method: str | None = None, path_prefix: str | None = None) -> list[dict[str, Any]]:
+        with self.state.lock:
+            out = list(self.state.requests)
+        if method:
+            out = [r for r in out if r["method"] == method]
+        if path_prefix:
+            out = [r for r in out if urlsplit(r["path"]).path.startswith(path_prefix)]
+        return out
+
+    def non_token_requests(self) -> list[dict[str, Any]]:
+        return [r for r in self.requests() if urlsplit(r["path"]).path != "/oauth/v2/token"]
+
+    def __enter__(self) -> "FakeZitadel":
+        return self.start()
+
+    def __exit__(self, *exc: object) -> None:
+        self.stop()

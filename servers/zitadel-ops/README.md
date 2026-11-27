@@ -1,0 +1,204 @@
+# zitadel-ops — approval-gated MCP server for a self-hosted ZITADEL
+
+One MCP server that reads and writes a single self-hosted ZITADEL instance
+(target deployment: ZITADEL 4.20.5 behind `https://<instance>`), authenticated as
+a ZITADEL **service account** with a private-key JWT assertion, and gated so that
+**every write needs an approval this server cannot produce**.
+
+Status: **new, unreleased, never deployed.** No credential has been used against
+a real ZITADEL instance and no real write has been sent. The API shapes come
+from the **v4.20.5** protobufs, the route liveness from unauthenticated status
+probes (the two old REST routes return 404; the Connect routes return 401), and
+behaviour from a fake that serves real HTTPS and verifies real RS256 assertions
+(`tests/fake_zitadel.py`). See [`docs/limitations.md`](docs/limitations.md) for
+what that does and does not prove.
+
+## What it can do
+
+Reads (advertised in both modes):
+
+| Tool | Effect | Calls |
+| --- | --- | --- |
+| `zitadel_whoami` | read | `GET /v2/users/{service_user_id}` — proves the key works, prints its fingerprint, never the key |
+| `zitadel_health` | read | `GET /.well-known/openid-configuration` — no auth; compares issuer to the configured origin |
+| `zitadel_list_capabilities` | read | none — the implemented/not-implemented list, generated from the registry |
+| `zitadel_list_users` | read | `POST /v2/users` with optional email / username / org / state filters |
+| `zitadel_get_user` | read | `GET /v2/users/{id}` |
+| `zitadel_list_user_authorizations` | read | `POST /zitadel.authorization.v2.AuthorizationService/ListAuthorizations` (Connect) |
+| `zitadel_list_applications` | read | `POST /zitadel.application.v2.ApplicationService/ListApplications` (Connect) |
+| `zitadel_list_organizations` | read | `POST /v2/organizations/_search` |
+| `zitadel_get_default_organization` | read | `GET /v2/settings` (needs `policy.read`) |
+| `zitadel_list_projects` | read | `POST /zitadel.project.v2.ProjectService/ListProjects` (Connect) |
+
+Writes (advertised only when `ZITADEL_MCP_MODE=apply`, all approval-gated):
+
+| Tool | Reversible? | Calls |
+| --- | --- | --- |
+| `zitadel_create_human_user` | yes (deactivate/delete) | `POST /v2/users/new`, then `GET /v2/users/{id}` read-back |
+| `zitadel_update_human_profile` | yes | `PATCH /v2/users/{id}` (names only), read-back |
+| `zitadel_deactivate_user` | yes | `GET`, `POST /v2/users/{id}/deactivate`, `GET` |
+| `zitadel_reactivate_user` | yes | `GET`, `POST /v2/users/{id}/reactivate`, `GET` |
+| `zitadel_delete_user` | **no** | `GET`, `DELETE /v2/users/{id}`, `GET` (verified: 404 or `USER_STATE_DELETED`) |
+| `zitadel_create_machine_user` | yes | `POST /v2/users/new` (`machine`), read-back |
+| `zitadel_add_machine_secret` | yes (rotate/remove) | `GET`, `POST /v2/users/{id}/secret` — secret shown **once** |
+| `zitadel_create_api_application` | yes | `ApplicationService/CreateApplication` (Connect) — client secret shown once with `BASIC` |
+| `zitadel_generate_application_secret` | yes (rotates) | `ApplicationService/GenerateClientSecret` (Connect) |
+| `zitadel_create_authorization` | yes | `AuthorizationService/CreateAuthorization` (Connect) |
+
+The M2M flow is `create_machine_user` → `add_machine_secret` → (optional)
+`create_api_application` → `create_authorization`. Each step is its own plan and
+its own approval.
+
+`zitadel_delete_user` is the only delete implemented, because it is the one the
+user permitted. Every other ZITADEL delete (organizations, domains, authorizations,
+project grants, machine keys/secrets, pats, IdP links, MFA factors, …) is listed
+in `gate.DENIED_OPERATIONS` and has no tool. There is no generic request tool, so
+"not a tool" means "not reachable".
+
+## What it cannot do
+
+Enumerated in full in `zitadel_list_capabilities` and
+[`docs/limitations.md`](docs/limitations.md). In short: no project/grant writes,
+no application updates or deletions, no machine keys or PATs, no passwords, no
+email or phone changes, no MFA/IdP/passkey management, no instance settings
+writes, no audit-log or session reads. It is a narrow user/M2M operations
+server, not a ZITADEL admin console.
+
+## Authentication to ZITADEL
+
+Service-account **JWT profile** (RFC 7523), the documented machine credential:
+
+1. `POST /oauth/v2/token` with
+   `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`,
+   `assertion=<RS256 JWT signed with the service account's key>`,
+   `scope=openid urn:zitadel:iam:org:project:id:zitadel:aud`.
+   The second scope is required: ZITADEL's v2 APIs reject an access token that
+   does not carry the ZITADEL API project in its audience
+   ([docs](https://zitadel.com/docs/guides/integrate/zitadel-apis/access-zitadel-apis)).
+2. The assertion's `iss`/`sub` are the service user id, `aud` is the instance
+   origin and nothing else (no path, no project id), lifetime 300 s, `kid` is
+   the key id. A project is not an assertion audience; project audiences are
+   requested through the `:aud` scope on the token request.
+3. The access token is cached in memory until 60 s before expiry.
+
+No password path exists. The key is read from a file (mode must be 0600 or
+stricter), never from an environment variable, and never returned or logged.
+
+## Configuration
+
+| Variable | Required | Meaning |
+| --- | --- | --- |
+| `ZITADEL_BASE_URL` | yes | `https://` origin of the instance only; no path, query or credentials. `http://` is refused at startup. |
+| `ZITADEL_SERVICE_USER_ID` | yes | numeric service-account user id |
+| `ZITADEL_PRIVATE_KEY_FILE` | yes | the Console-downloaded service-account JSON key (`{"type","keyId","key","userId"}`) |
+| `ZITADEL_KEY_ID` | no | override the `kid` from the key file |
+| `ZITADEL_PROJECT_ID` | **removed** | setting it is a startup error; a project id in the assertion `aud` is not a documented ZITADEL audience |
+| `ZITADEL_CA_BUNDLE` | for private CAs | PEM bundle to verify the instance's TLS certificate |
+| `ZITADEL_HTTP_TIMEOUT`, `ZITADEL_MAX_PAGE_SIZE` | no | 20 s, 100 |
+| `ZITADEL_MCP_MODE` | no | `read` (default) or `apply` |
+| `ZITADEL_MCP_APPROVAL` | no | `signed` (default and only mode in apply), `none` (read only). `apply` + `none` refuses to start; `hmac` is refused. |
+| `ZITADEL_MCP_APPROVER_ISSUER` | in apply | the approver identity this server trusts |
+| `ZITADEL_MCP_APPROVER_PUBLIC_KEY_FILE` | in apply | Ed25519 or RSA **public** key of the approver |
+| `ZITADEL_MCP_APPROVAL_STORE_DIR` | in apply | directory for durable single-use nonce records; shared by replicas, persistent |
+| `ZITADEL_MCP_APPROVER_SHARED_KEY_FILE` | **removed** | setting it is a startup error (a shared HMAC key lets the server sign what it verifies) |
+| `ZITADEL_MCP_APPROVAL_TTL_SECONDS` | no | maximum accepted approval lifetime, 30–3600 s, default 600 |
+| `ZITADEL_MCP_AUDIT_LOG` | recommended | JSON-lines audit file for write attempts |
+| `ZITADEL_MCP_LOG_LEVEL` | no | `INFO` |
+| `MCP_HTTP_AUTH_TOKEN` / `MCP_HTTP_AUTH_TOKEN_FILE` | for HTTP | this endpoint's own bearer token (shared transport) |
+| `MCP_HTTP_ALLOWED_HOSTS`, `MCP_HTTP_HOST`, `MCP_HTTP_PORT` | for HTTP | transport allowlist and bind |
+
+Every startup failure exits `2` with one line on stderr that names variables,
+never values.
+
+## Human approval — how a write actually works
+
+1. The model calls a write **without** `approval`. Nothing is sent to ZITADEL.
+   The answer is a plan:
+
+   ```json
+   {"executed": false, "operation": "zitadel_deactivate_user",
+    "digest": "<sha256 of operation + canonical arguments>",
+    "origin": "https://idp.example.org", "irreversible": false,
+    "arguments": {...redacted...}, "approvalIssuer": "approver@example.org",
+    "note": "Nothing was sent to ZITADEL. This server cannot mint the approval itself."}
+   ```
+
+2. A human reviews that plan. The approver — a separate process holding an
+   Ed25519 private key the server does **not** have — signs the **operation and
+   arguments**, not an opaque digest:
+
+   ```bash
+   zitadel-ops-approve keygen --private approver.key --public approver.pub   # once, offline
+   zitadel-ops-approve sign --private approver.key --issuer approver@example.org \
+       --origin https://idp.example.org --operation zitadel_deactivate_user \
+       --arguments-file plan.arguments.json --out approval.json
+   ```
+
+   The CLI recomputes the digest from what it was shown and prints the operation,
+   origin, digest and redacted arguments. It refuses to sign if an optional
+   `--digest` does not match the arguments.
+
+3. The call is repeated with the same arguments plus `approval: <that object>`.
+   The server checks issuer, origin, digest, signature and `iat`/`exp`, then
+   **consumes the nonce in the durable store** (single use across threads,
+   processes and restarts) and only then executes, read-back included.
+
+A write without a valid approval is refused with a structured error and never
+reaches ZITADEL. The server cannot manufacture one: it holds only the public
+key, and a shared-secret mode no longer exists. A signature proves the key
+holder signed these arguments; it does **not** by itself prove a human reviewed
+them — keep the private key out of the agent's reach.
+
+`approve_cli.py` is **not** part of the server image. It is the operator's tool;
+deploying it next to the server would collapse the separation.
+
+## Running
+
+```bash
+# stdio (local MCP clients)
+python -m zitadel_ops
+
+# authenticated Streamable HTTP
+python -m zitadel_ops.http_main
+```
+
+## Tests
+
+```bash
+# from the server directory
+PYTHONPATH="src:tests" python -m pytest tests -q
+
+# from the repo root
+PYTHONPATH="servers/zitadel-ops/src:servers/zitadel-ops/tests:packages/mcp_http_transport/src" \
+  python -m pytest servers/zitadel-ops/tests -q
+```
+
+The suite is hermetic: an in-process fake serves real HTTPS with a throwaway
+certificate and verifies the real RS256 assertion; no network, no real
+credential, no Docker. It covers the gate, approval verification (including
+forgery, replay, expiry, wrong instance, wrong arguments), MCP `tools/list` and
+`tools/call` in both modes, the end-to-end HTTP stack, fail-closed startup, and
+the read shapes sent upstream.
+
+## Layout
+
+```
+servers/zitadel-ops/
+  pyproject.toml
+  src/zitadel_ops/
+    settings.py     configuration, key-file parsing, fail-closed rules
+    auth.py         RS256 assertion + token cache
+    client.py       fixed-origin HTTPS client, redirect/proxy refusal, sanitized errors
+    gate.py         effect classification, mode/approval gate, denied operations
+    approval.py     approval verification (public key only; no HMAC mode)
+    approval_store.py  durable, atomic single-use nonce records
+    approve_cli.py  the approver's separate CLI
+    operations.py   typed tools: validation, request bodies, projections
+    server.py       MCP wiring, gate-first dispatch, plan, audit
+    http_main.py    authenticated Streamable HTTP entry point
+    __main__.py     stdio entry point
+  tests/
+  docs/contract-sources.md
+  docs/limitations.md
+  docs/deployment.md
+```
