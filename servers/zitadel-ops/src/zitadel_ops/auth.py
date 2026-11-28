@@ -1,11 +1,21 @@
-"""Service-account credential: private-key JWT assertion, exchanged for a token.
+"""Service-account credentials exchanged for a token, two documented methods.
 
-ZITADEL's documented machine authentication for service accounts is the JWT
-profile (RFC 7523): sign a short-lived assertion with the service account's
-private key and present it to ``/oauth/v2/token`` with
-``grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer``. No password, no
-client secret, and the key is revocable server-side without touching this
-process's configuration.
+ZITADEL documents two machine-authentication methods, and this module
+implements both without letting either one weaken the other:
+
+* **Private-key JWT (RFC 7523)** — sign a short-lived assertion with the
+  service account's key and present it with
+  ``grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer``.
+  https://zitadel.com/docs/guides/integrate/service-accounts/private-key-jwt
+* **Client credentials** — ``grant_type=client_credentials`` with the client
+  authenticated by ``client_secret_basic``: the ``Authorization: Basic`` value
+  is ``base64(formUrlEncode(client_id) + ":" + formUrlEncode(client_secret))``.
+  https://zitadel.com/docs/apis/openidoauth/authn-methods#client-secret-basic
+  and https://zitadel.com/docs/guides/integrate/service-accounts/client-credentials
+
+Client credentials are sent **in the header only**. ZITADEL also accepts the
+pair in the body, but a body is far more likely to be captured by a proxy log
+or a request debugger, and this server must not put a secret there.
 
 Constraints, each of which exists for a concrete failure mode:
 
@@ -13,35 +23,44 @@ Constraints, each of which exists for a concrete failure mode:
   A captured assertion is useless after that, and replay is bounded by
   ZITADEL's own ``iat``/``exp`` window.
 * **The access token is cached in memory only**, next to its expiry, and is
-  never written to disk or a log.
+  never written to disk or a log. Client-credentials tokens are cached the
+  same way.
 * **The client is single-origin.** ``httpx.Client`` is created with
   ``base_url`` set to the instance origin, so a relative path can only ever
   address this instance.
-* **Redirects are never followed.** The bearer token would otherwise be
-  forwarded to whatever host a redirect names. A 3xx is surfaced as an error.
+* **Redirects are never followed.** The bearer token (or the assertion) would
+  otherwise be forwarded to whatever host a redirect names. A 3xx is surfaced
+  as an error.
 * **No proxy from the environment is honoured by default.** ``trust_env=False``
   prevents an attacker-controlled ``HTTPS_PROXY`` from receiving the token.
+* **No credential value reaches a message.** Errors carry the HTTP status and
+  a short OAuth ``error`` code only; ``repr`` of the cache and of the
+  credential objects shows at most a fingerprint.
 """
 
 from __future__ import annotations
 
 import base64
 import json
+import ssl
 import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Mapping
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 
 import httpx
 
-from .settings import KeyMaterial, ZitadelSettings
+from .settings import AUTH_CLIENT_CREDENTIALS, ClientCredentials, KeyMaterial, ZitadelSettings
 
 __all__ = [
     "AssertionSigner",
+    "GRANT_CLIENT_CREDENTIALS",
+    "GRANT_JWT_BEARER",
     "TokenCache",
     "TokenError",
     "b64url",
+    "basic_authorization",
 ]
 
 #: Refresh this many seconds before the stated expiry.
@@ -53,13 +72,43 @@ MAX_ACCESS_TOKEN_LIFETIME = 24 * 3600
 
 BACKGROUND_CLAIMS_ENV = "ZITADEL_TOKEN_BACKGROUND"
 
+GRANT_JWT_BEARER = "urn:ietf:params:oauth:grant-type:jwt-bearer"
+GRANT_CLIENT_CREDENTIALS = "client_credentials"
+
+
+def tls_verify(ca_bundle: str | None) -> ssl.SSLContext | bool:
+    """The client's ``verify`` value.
+
+    ``None`` means the system trust store; a path means exactly that PEM bundle
+    and nothing else. The context is built here rather than passing the path to
+    ``httpx``, whose string form is deprecated (and the repo turns deprecation
+    warnings into errors).
+    """
+    if not ca_bundle:
+        return True
+    return ssl.create_default_context(cafile=ca_bundle)
+
 
 class TokenError(RuntimeError):
-    """The token endpoint refused the assertion. Messages never contain key material."""
+    """The token endpoint refused the credential. Messages never contain key material."""
 
 
 def b64url(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def basic_authorization(credentials: ClientCredentials) -> str:
+    """The ``client_secret_basic`` header value ZITADEL documents.
+
+    ``Authorization: "Basic " + base64( formUrlEncode(client_id) + ":" +
+    formUrlEncode(client_secret) )`` — form-urlencoded *before* base64, which is
+    RFC 6749 §2.3.1 and what ZITADEL's own example header encodes (its
+    ``client_secret`` ``veryweaksecret!`` becomes ``%21``). Base64ing the raw
+    pair is the common mistake and produces a header ZITADEL rejects for any
+    value containing ``@``, ``:``, ``!`` or a space.
+    """
+    encoded = f"{quote(credentials.client_id, safe='')}:{quote(credentials.client_secret, safe='')}"
+    return "Basic " + base64.b64encode(encoded.encode("utf-8")).decode("ascii")
 
 
 class AssertionSigner:
@@ -146,7 +195,7 @@ def _scopes(settings: ZitadelSettings) -> str:
 
 
 class TokenCache:
-    """Fetch and cache one access token for one service account."""
+    """Fetch and cache one access token for one configured credential."""
 
     def __init__(
         self,
@@ -155,21 +204,28 @@ class TokenCache:
         transport: httpx.BaseTransport | None = None,
         clock=time.time,
     ) -> None:
-        if settings.key is None:
-            raise TokenError("no key material is configured on settings")
         self._settings = settings
-        self._signer = AssertionSigner(settings.key, audience=settings.assertion_audience)
+        self._client_credentials: ClientCredentials | None = None
+        self._signer: AssertionSigner | None = None
+        if settings.auth_method == AUTH_CLIENT_CREDENTIALS:
+            if settings.client_credentials is None:
+                raise TokenError("client_credentials is selected but no credentials are configured")
+            self._client_credentials = settings.client_credentials
+        else:
+            if settings.key is None:
+                raise TokenError("no key material is configured on settings")
+            self._signer = AssertionSigner(settings.key, audience=settings.assertion_audience)
         self._clock = clock
         self._lock = threading.Lock()
         self._cached: _Cached | None = None
         self._http = httpx.Client(
             base_url=settings.api_origin,
-            headers={"Accept": "application/json", "User-Agent": "zitadel-ops-mcp"},
+            headers={"Accept": "application/json", "User-Agent": settings.user_agent},
             follow_redirects=False,
-            # Never inherit a proxy: it would see the assertion and the token.
+            # Never inherit a proxy: it would see the assertion/secret and the token.
             trust_env=False,
             # An explicit bundle for a private CA; still no env-based trust.
-            verify=settings.ca_bundle or True,
+            verify=tls_verify(settings.ca_bundle),
             timeout=httpx.Timeout(settings.request_timeout),
             transport=transport,
         )
@@ -181,30 +237,49 @@ class TokenCache:
         with self._lock:
             self._cached = None
 
-    def _fetch(self) -> _Cached:
+    def _token_request(self) -> tuple[bytes, dict[str, str]]:
+        """The exact token request for the configured method.
+
+        Returns ``(form_body, headers)``. The client-credentials secret exists
+        only in the returned header; neither branch puts a credential in the
+        body, and the body is the only part a form-logging proxy records.
+        """
+        if self._client_credentials is not None:
+            body = urlencode(
+                {
+                    "grant_type": GRANT_CLIENT_CREDENTIALS,
+                    "scope": _scopes(self._settings),
+                }
+            )
+            return body.encode("ascii"), {
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Authorization": basic_authorization(self._client_credentials),
+            }
+        assert self._signer is not None  # constructor invariant
         body = urlencode(
             {
-                "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+                "grant_type": GRANT_JWT_BEARER,
                 "assertion": self._signer.sign(now=int(self._clock())),
                 "scope": _scopes(self._settings),
             }
         )
+        return body.encode("ascii"), {"Content-Type": "application/x-www-form-urlencoded"}
+
+    def _fetch(self) -> _Cached:
+        body, headers = self._token_request()
         try:
-            response = self._http.post(
-                "/oauth/v2/token",
-                content=body.encode("ascii"),
-                headers={"Content-Type": "application/x-www-form-urlencoded"},
-            )
+            response = self._http.post("/oauth/v2/token", content=body, headers=headers)
         except httpx.HTTPError as exc:
             raise TokenError(f"token request failed ({type(exc).__name__})") from exc
         raw = _read_bounded(response, self._settings.max_response_bytes)
         if response.is_redirect:
             raise TokenError(
                 f"token endpoint returned {response.status_code}; redirects are not "
-                "followed because the assertion would be forwarded"
+                "followed because the credential would be forwarded"
             )
         if response.status_code != 200:
-            # Never echo the body: it may quote the assertion or a key fragment.
+            # Never echo the body: it may quote the assertion, the client id or
+            # a key fragment.
             raise TokenError(
                 f"token endpoint returned HTTP {response.status_code} "
                 f"(error={_error_code(raw) or 'unknown'})"
@@ -236,8 +311,18 @@ class TokenCache:
     def key_fingerprint(self) -> str:
         return self._settings.key.fingerprint if self._settings.key else ""
 
+    @property
+    def credential_fingerprint(self) -> str:
+        if self._client_credentials is not None:
+            return self._client_credentials.fingerprint
+        return self.key_fingerprint
+
     def __repr__(self) -> str:  # pragma: no cover - trivial
-        return f"TokenCache(user_id={self._settings.user_id!r}, token=<redacted>)"
+        if self._client_credentials is not None:
+            identity = f"client={self._client_credentials.fingerprint!r}"
+        else:
+            identity = f"user_id={self._settings.user_id!r}"
+        return f"TokenCache({identity}, token=<redacted>)"
 
 
 def _read_bounded(response: httpx.Response, limit: int) -> bytes:

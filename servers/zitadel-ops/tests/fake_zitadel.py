@@ -81,6 +81,12 @@ class _State:
         self.token_validity: float = 3600.0
         self.fail_writes_after_send = False
         self.reject_assertion = False
+        # Client-credentials knobs: the fake accepts exactly these values via
+        # HTTP Basic, or refuses the grant when none are configured.
+        self.client_id: str | None = None
+        self.client_secret: str | None = None
+        self.reject_client_credentials = False
+        self.token_redirect: str | None = None
         # Delete behaviour knobs: the real instance returns 200 then either a
         # 404 or a USER_STATE_DELETED read model, and can refuse with 403.
         self.delete_status: int | None = None
@@ -423,7 +429,18 @@ def _make_handler(state: _State, service_user_id: str, public_keys: dict[str, st
         # -- endpoints ---------------------------------------------------
         def _token(self, body: bytes) -> None:
             form = parse_qs(body.decode())
-            if form.get("grant_type", [""])[0] != "urn:ietf:params:oauth:grant-type:jwt-bearer":
+            grant = form.get("grant_type", [""])[0]
+            if grant == "client_credentials":
+                with state.lock:
+                    redirect = state.token_redirect
+                if redirect:
+                    self._json(302, {}, headers={"Location": redirect})
+                    return
+                if not self._client_credentials_ok(form):
+                    return
+                self._issue_token(form)
+                return
+            if grant != "urn:ietf:params:oauth:grant-type:jwt-bearer":
                 self._json(400, {"error": "unsupported_grant_type"})
                 return
             if state.reject_assertion:
@@ -433,6 +450,50 @@ def _make_handler(state: _State, service_user_id: str, public_keys: dict[str, st
             if not ok:
                 self._json(400, {"error": "invalid_grant", "error_description": reason})
                 return
+            self._issue_token(form)
+
+        def _client_credentials_ok(self, form: dict[str, list[str]]) -> bool:
+            """HTTP Basic only, form-urlencoded per ``client_secret_basic``.
+
+            ZITADEL documents ``base64(formUrlEncode(client_id) + ":" +
+            formUrlEncode(client_secret))`` and this fake enforces it, so a
+            client that base64s the raw pair passes here only if neither value
+            needs encoding -- which is why the tests use values that do.
+            """
+            from urllib.parse import unquote_plus
+
+            with state.lock:
+                client_id, secret, reject = state.client_id, state.client_secret, state.reject_client_credentials
+            if reject or not client_id or not secret:
+                self._json(401, {"error": "invalid_client", "error_description": "client credentials not configured"})
+                return False
+            if "client_secret" in form or "client_id" in form:
+                # The body form is a valid ZITADEL method, but this server must
+                # use Basic so no secret ever appears in a logged body.
+                self._json(400, {"error": "invalid_request", "error_description": "use client_secret_basic"})
+                return False
+            header = self.headers.get("Authorization") or ""
+            if not header.startswith("Basic "):
+                self._json(401, {"error": "invalid_client", "error_description": "missing basic auth"})
+                return False
+            try:
+                decoded = base64.b64decode(header[len("Basic "):], validate=True).decode("utf-8")
+            except (ValueError, TypeError):
+                self._json(401, {"error": "invalid_client", "error_description": "undecodable basic auth"})
+                return False
+            username, sep, password = decoded.partition(":")
+            if not sep or unquote_plus(username) != client_id or unquote_plus(password) != secret:
+                self._json(401, {"error": "invalid_client", "error_description": "wrong client"})
+                return False
+            if (self.headers.get("Content-Type") or "").split(";")[0].strip() != "application/x-www-form-urlencoded":
+                self._json(400, {"error": "invalid_request", "error_description": "wrong content type"})
+                return False
+            if not form.get("scope", [""])[0]:
+                self._json(400, {"error": "invalid_scope", "error_description": "scope required"})
+                return False
+            return True
+
+        def _issue_token(self, form: dict[str, list[str]]) -> None:
             value = "fake-access-token-" + base64.urlsafe_b64encode(str(time.time_ns()).encode()).decode()
             with state.lock:
                 state.tokens.append({"value": value, "scope": form.get("scope", [""])[0]})
@@ -630,8 +691,17 @@ def _make_handler(state: _State, service_user_id: str, public_keys: dict[str, st
 class FakeZitadel:
     """Run the fake on an ephemeral loopback HTTPS port."""
 
-    def __init__(self, *, service_user_id: str, key_id: str) -> None:
+    def __init__(
+        self,
+        *,
+        service_user_id: str,
+        key_id: str,
+        client_id: str | None = None,
+        client_secret: str | None = None,
+    ) -> None:
         self.state = _State()
+        self.state.client_id = client_id
+        self.state.client_secret = client_secret
         self.service_user_id = service_user_id
         self.key_id = key_id
         private_pem, public_pem = make_key_pair()

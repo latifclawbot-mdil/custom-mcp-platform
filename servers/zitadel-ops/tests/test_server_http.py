@@ -452,7 +452,10 @@ def test_private_key_is_never_in_the_server_log_or_process_startup_line(upstream
     with spawn_http(env, workdir, port) as (_, log_path):
         time.sleep(0.2)
         log = log_path.read_text(errors="replace")
-        assert "key_fingerprint=" in log
+        # The startup line names the method and a credential fingerprint, never
+        # the key: the fingerprint identifies which key loaded, not its bytes.
+        assert "auth=private_key_jwt" in log
+        assert "credential_fingerprint=" in log
         assert "PRIVATE KEY" not in log
         pem_body = upstream.private_pem.splitlines()[3]
         assert pem_body not in log
@@ -632,4 +635,120 @@ async def test_a_write_server_without_a_replay_store_refuses_to_start(upstream, 
     stderr = result.stderr.decode()
     assert result.returncode == 2
     assert "ZITADEL_MCP_APPROVAL_STORE_DIR is required" in stderr
+    assert not port_is_open(port)
+
+
+# -- client credentials over the real HTTP stack ----------------------------
+
+CC_CLIENT_ID = "synthetic-client-opaque-id"
+CC_CLIENT_SECRET = "cc-secret-0123456789abcdef-do-not-log"
+
+
+def cc_server_env(upstream: FakeZitadel, workdir: Path, *, port: int, mode: str = "read", **overrides: str | None) -> dict[str, str]:
+    """A read-only deployment authenticated with client credentials only.
+
+    No service user id: the live client id is opaque, and this server must not
+    assume it is a user id.
+    """
+    credentials = workdir / "provisioner-client.json"
+    credentials.write_text(json.dumps({"client_id": CC_CLIENT_ID, "client_secret": CC_CLIENT_SECRET}))
+    credentials.chmod(0o600)
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "PYTHONPATH": f"{SERVER_SRC}:{TRANSPORT_SRC}",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "MCP_HTTP_AUTH_TOKEN": TEST_TOKEN,
+        "MCP_HTTP_HOST": "127.0.0.1",
+        "MCP_HTTP_PORT": str(port),
+        "MCP_HTTP_ALLOWED_HOSTS": "127.0.0.1",
+        "ZITADEL_BASE_URL": upstream.origin,
+        "ZITADEL_CLIENT_CREDENTIALS_FILE": str(credentials),
+        "ZITADEL_MCP_MODE": mode,
+        "ZITADEL_CA_BUNDLE": upstream.ca_bundle,
+        "ZITADEL_MCP_LOG_LEVEL": "INFO",
+    }
+    for name, value in overrides.items():
+        if value is None:
+            env.pop(name, None)
+        else:
+            env[name] = value
+    return env
+
+
+async def test_client_credentials_deployment_reads_and_redacts(upstream, workdir):
+    """The deployment shape: opaque client id, no user id, whoami stays honest."""
+    upstream.state.client_id = CC_CLIENT_ID
+    upstream.state.client_secret = CC_CLIENT_SECRET
+    port = free_port()
+    env = cc_server_env(upstream, workdir, port=port)
+    assert "ZITADEL_SERVICE_USER_ID" not in env
+    url = f"http://127.0.0.1:{port}/mcp"
+    from mcp.client.session import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+
+    before_tokens = len(upstream.requests(path_prefix="/oauth/v2/token"))
+    try:
+        with spawn_http(env, workdir, port) as (_, log_path):
+            async with client_for(upstream) as http_client:
+                async with streamable_http_client(url, http_client=http_client) as (read, write):
+                    async with ClientSession(read, write) as session:
+                        await session.initialize()
+                        me = await session.call_tool("zitadel_whoami", {})
+                        assert me.is_error is False, me
+                        payload = me.structured_content
+                        assert payload["authenticationMethod"] == "client_credentials"
+                        assert payload["serviceUserId"] is None
+                        assert payload["serviceUserLookup"] == "not_configured"
+                        assert payload["user"] is None
+
+                        users = await session.call_tool("zitadel_list_users", {"page_size": 2})
+                        assert users.is_error is False, users
+                        assert users.structured_content["totalResult"] >= 2
+
+                        orgs = await session.call_tool("zitadel_list_organizations", {})
+                        assert orgs.is_error is False, orgs
+
+                        projects = await session.call_tool("zitadel_list_projects", {})
+                        assert projects.is_error is False, projects
+                        assert projects.structured_content["totalResult"] >= 1
+
+                        body = me.content[0].text + users.content[0].text
+            log = log_path.read_text(errors="replace")
+        token_requests = upstream.requests(path_prefix="/oauth/v2/token")[before_tokens:]
+        assert token_requests, "the client-credentials exchange must have happened"
+        for request in token_requests:
+            assert request["headers"]["authorization"].startswith("Basic ")
+            assert CC_CLIENT_SECRET not in request["body"]
+            assert request["body"].startswith("grant_type=client_credentials")
+        for surface in (log, body):
+            assert CC_CLIENT_SECRET not in surface
+            assert CC_CLIENT_ID not in surface
+        assert "auth=client_credentials" in log
+        assert "service_user=unset" in log
+    finally:
+        upstream.state.client_id = "78366401571920522@acme"
+        upstream.state.client_secret = "veryweaksecret!"
+
+
+def test_a_client_credentials_deployment_refuses_to_start_with_a_readable_credentials_file(upstream, workdir):
+    upstream.state.client_id = CC_CLIENT_ID
+    upstream.state.client_secret = CC_CLIENT_SECRET
+    try:
+        port = free_port()
+        env = cc_server_env(upstream, workdir, port=port)
+        Path(env["ZITADEL_CLIENT_CREDENTIALS_FILE"]).chmod(0o644)
+        result = subprocess.run(
+            [sys.executable, "-m", "zitadel_ops.http_main"],
+            env=env,
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            timeout=60,
+        )
+    finally:
+        upstream.state.client_id = "78366401571920522@acme"
+        upstream.state.client_secret = "veryweaksecret!"
+    stderr = result.stderr.decode()
+    assert result.returncode == 2, stderr
+    assert "group or others" in stderr
+    assert CC_CLIENT_SECRET not in stderr
     assert not port_is_open(port)

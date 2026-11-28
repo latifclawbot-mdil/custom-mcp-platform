@@ -44,6 +44,7 @@ returned 404 on the very instance the deployment targets.
 | `proto/zitadel/application/v2/application_service.proto`, `application/v2/application.proto`, `application/v2/api.proto` | `CreateApplication`, `ListApplications`, `GenerateClientSecret`, `APIConfiguration`, `APIAuthMethodType` |
 | `proto/zitadel/authorization/v2/authorization_service.proto`, `authorization/v2/authorization.proto` | `ListAuthorizations`, `CreateAuthorization`, `AuthorizationsSearchFilter.inUserIds`, `Authorization` |
 | `proto/zitadel/filter/v2/filter.proto` | `PaginationRequest`/`PaginationResponse`, `InIDsFilter` |
+| ZITADEL docs: `zitadel.com/docs/guides/integrate/service-accounts/private-key-jwt`, `…/client-credentials`, `apis/openidoauth/authn-methods`, `apis/openidoauth/endpoints`, `guides/integrate/zitadel-apis/access-zitadel-apis` | The two token grants: JWT-bearer assertion claims, `client_credentials`, the `client_secret_basic` header form, and the reserved `urn:zitadel:iam:org:project:id:zitadel:aud` audience scope required for API access |
 | ZITADEL docs: `zitadel.com/docs/apis/v2`, per-operation pages (`…/ProjectService.ListProjects`, `…/ApplicationService.ListApplications`/`CreateApplication`/`GetApplication`, `…/AuthorizationService.ListAuthorizations`/`CreateAuthorization`, `…/UserService.AddSecret`) | Connect path form, the `Connect-Protocol-Version: 1` header, and response field names compared against the published examples |
 
 The test fake (`tests/fake_zitadel.py`) implements the same shapes — including

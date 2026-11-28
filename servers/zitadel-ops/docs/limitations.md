@@ -222,27 +222,66 @@ What it does **not** prove:
 - The HTTP endpoint uses the shared platform transport: one bearer token, no
   OAuth, no per-caller identity, TLS terminated by the platform proxy. Its token
   must come from `MCP_HTTP_AUTH_TOKEN_FILE` in containers.
+- **Two credential methods, one at a time.** `private_key_jwt` (RSA key file) or
+  `client_credentials` (client id + secret file). Both files must be mode 0600
+  or stricter and are read once at startup; configuring both is a startup
+  refusal, not a precedence rule.
+- **Client credentials go in the header only**, as `client_secret_basic`
+  (`base64(formUrlEncode(id) + ":" + formUrlEncode(secret))`). ZITADEL also
+  accepts the pair in the body; this server never sends it there. The header is
+  not logged by this server. Note that an upstream reverse proxy that logs
+  *request headers* would still see it — terminate or scrub at the proxy, and
+  never enable header-level debug logging on the instance's edge.
+- **The client id is opaque.** It is never used as a user id. With
+  `client_credentials` and no `ZITADEL_SERVICE_USER_ID`, `zitadel_whoami`
+  reports `serviceUserId: null`, `serviceUserLookup: "not_configured"` and
+  `user: null`; it does not guess. Set the variable to have whoami read the
+  service user as a final proof that the credential can read that user.
+- A token-endpoint failure is a structured `authentication_failed` tool result
+  carrying the HTTP status and OAuth `error` code, never a raw exception
+  (which the MCP transport would report as an opaque `UnexpectedToolError`).
+  It is never a `transport_error`, because nothing was sent with a bearer.
 - The outbound client ignores `HTTP(S)_PROXY`/`NO_PROXY` deliberately, so no
-  environment-configured proxy can see the assertion or token.
+  environment-configured proxy can see the assertion, the Basic header or the
+  token.
 - Redirects are never followed (a 3xx is an error), responses are size-bounded
-  (4 MiB), and error text is sanitized: JWT-shaped strings, PEM blocks, emails
-  and control characters are removed before text reaches a model.
+  (4 MiB), and error text is sanitized: credential values (by exact match),
+  JWT-shaped strings, PEM blocks, emails and control characters are removed
+  before text reaches a model.
 - TLS trust is the system store, or exactly the bundle in `ZITADEL_CA_BUNDLE`.
 - `initialize` and `tools/list` contact no upstream; the token is fetched on the
   first tool call.
+- `ZITADEL_USER_AGENT` exists because one deployment's edge refused the default
+  agent. It is configuration, not evidence that ZITADEL requires a browser: this
+  server authenticated successfully without one, and nothing here depends on a
+  browser-like string.
 
 ## Testing and evidence limits
 
 - Everything was verified against a **fake** instance that serves real HTTPS,
-  verifies the real RS256 assertion, serves the Connect paths with the
-  `Connect-Protocol-Version` check, and returns 404 for the two removed REST
-  routes. It is not ZITADEL: request-shape correctness rests on
-  `docs/contract-sources.md`.
-- No credential was ever read from a real instance and no real write was sent.
-  The unauthenticated status probes above are the only contact with the real
-  host, and they carried no credential.
+  verifies the real RS256 assertion, verifies the real `client_secret_basic`
+  exchange (form-urlencoding before base64; body credentials refused), serves
+  the Connect paths with the `Connect-Protocol-Version` check, and returns 404
+  for the two removed REST routes. It is not ZITADEL: request-shape correctness
+  rests on `docs/contract-sources.md`.
+  - The client-credentials Basic header is checked against ZITADEL's published
+    formula. The rendered example header on
+    `zitadel.com/docs/apis/openidoauth/authn-methods` decodes to
+    `78366401571920522%40amce` — `@amce` rather than `@acme` — which is a typo
+    in the doc; the same formula with the documented pair was computed
+    independently and is what the test pins.
+- **Read-only client-credentials contact with a real instance was made out of
+  band**, using a dedicated service user: the token exchange and
+  `GET /v2/users`, organizations and the Connect project/application listings
+  answered 200. What that does *not* establish: any write path, the field-level
+  request bodies of creates/updates, the approval flow, or token caching under a
+  real expiry. Those remain verified only against the fake.
+- The service-user identity was confirmed to work with a **numeric, opaque
+  client id** (`200000000000000001`) that must not be confused with a user id;
+  the tests pin that no user lookup is derived from it.
 - A review Docker image was built on a remote Docker host and its MCP handshake
   and read-only catalog were exercised offline with a synthetic key. Production
-  deployment and real-credential operation remain unverified.
+  deployment and real-credential operation of the full tool set remain
+  unverified.
 - Not exercised at scale: huge pages, or a long-running process across token
   expiry races.

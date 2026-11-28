@@ -25,11 +25,11 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 import httpx
 
-from .auth import TokenCache, TokenError
+from .auth import TokenCache, TokenError, tls_verify
 from .settings import ZitadelSettings
 
 __all__ = [
@@ -68,16 +68,38 @@ _CONNECT_SERVICES = (
 _PATH_SHAPE = re.compile(r"^/[A-Za-z0-9_./-]+$")
 
 
-def sanitize(text: str, *, limit: int = 300) -> str:
-    """Remove secrets and personal data from provider text; bound its length."""
+def sanitize(text: str, *, limit: int = 300, secrets: Sequence[str] = ()) -> str:
+    """Remove secrets and personal data from provider text; bound its length.
+
+    ``secrets`` are exact credential values (a client id or secret) that must
+    never appear in output, whatever shape they have. The pattern-based rules
+    catch JWTs, PEM blocks and emails; exact values catch a provider that
+    quotes a client id in an error body.
+    """
     if not isinstance(text, str):
         return ""
     cleaned = _CONTROL.sub(" ", text)
+    # Longest first, so a value that contains another is replaced whole.
+    for secret in sorted({s for s in secrets if isinstance(s, str) and s}, key=len, reverse=True):
+        cleaned = cleaned.replace(secret, "<redacted>")
     for pattern in _SECRET_SHAPES:
         cleaned = pattern.sub("<redacted>", cleaned)
     cleaned = _EMAIL.sub("<email>", cleaned)
     cleaned = " ".join(cleaned.split())
     return cleaned[:limit]
+
+
+def settings_secrets_for(settings: ZitadelSettings) -> tuple[str, ...]:
+    """Credential values the client and server must never echo.
+
+    Public name so the tool layer can scrub credential text it surfaces (for
+    example the token-endpoint failure detail) the same way the HTTP client
+    scrubs provider error bodies.
+    """
+    credentials = settings.client_credentials
+    if credentials is None:
+        return ()
+    return (credentials.client_id, credentials.client_secret)
 
 
 def _checked_path(path: str, *, operation: str) -> str:
@@ -132,7 +154,7 @@ class Reply:
     body: Any
 
 
-def _error_parts(raw: bytes) -> tuple[str | None, str]:
+def _error_parts(raw: bytes, *, secrets: Sequence[str] = ()) -> tuple[str | None, str]:
     try:
         payload = json.loads(raw)
     except ValueError:
@@ -142,8 +164,8 @@ def _error_parts(raw: bytes) -> tuple[str | None, str]:
     code = payload.get("code") or payload.get("error")
     message = payload.get("message") or payload.get("error_description") or ""
     return (
-        sanitize(code, limit=64) if isinstance(code, str) else None,
-        sanitize(message) if isinstance(message, str) else "",
+        sanitize(code, limit=64, secrets=secrets) if isinstance(code, str) else None,
+        sanitize(message, secrets=secrets) if isinstance(message, str) else "",
     )
 
 
@@ -158,15 +180,16 @@ class ZitadelClient:
         token_cache: TokenCache | None = None,
     ) -> None:
         self._settings = settings
+        self._secrets = settings_secrets_for(settings)
         self._tokens = token_cache or TokenCache(settings)
         self._http = httpx.Client(
             base_url=settings.api_origin,
-            headers={"Accept": "application/json", "User-Agent": "zitadel-ops-mcp"},
+            headers={"Accept": "application/json", "User-Agent": settings.user_agent},
             follow_redirects=False,
             # An env-configured proxy would observe the bearer token.
             trust_env=False,
             # An explicit bundle for a private CA; still no env-based trust.
-            verify=settings.ca_bundle or True,
+            verify=tls_verify(settings.ca_bundle),
             timeout=httpx.Timeout(settings.request_timeout),
             transport=transport,
         )
@@ -212,18 +235,15 @@ class ZitadelClient:
     ) -> Any:
         path = _checked_path(path, operation=operation)
         clean = {k: v for k, v in (params or {}).items() if v is not None}
-        request_headers = {"Authorization": f"Bearer {self._tokens.access_token()}"}
-        request_headers.update(headers or {})
+        authorization = {"Authorization": f"Bearer {self._tokens.access_token()}"}
         try:
             response = self._http.request(
                 method,
                 path,
                 params=clean or None,
                 json=dict(json_body) if json_body is not None else None,
-                headers=request_headers,
+                headers={**authorization, **(headers or {})},
             )
-        except TokenError as exc:
-            raise ZitadelTransportError(str(exc)) from exc
         except (httpx.TimeoutException, httpx.ConnectError, httpx.ReadError) as exc:
             if not idempotent:
                 raise AmbiguousWrite(
@@ -256,7 +276,7 @@ class ZitadelClient:
                 message="redirects are not followed because the bearer would be forwarded",
             )
         if response.status_code >= 300:
-            code, message = _error_parts(raw)
+            code, message = _error_parts(raw, secrets=self._secrets)
             raise ZitadelAPIError(response.status_code, operation=operation, code=code, message=message)
         if not raw:
             return None

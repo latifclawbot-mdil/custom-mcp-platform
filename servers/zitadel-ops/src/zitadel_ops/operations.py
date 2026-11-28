@@ -350,21 +350,42 @@ def project_organization(org: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def whoami(client: ZitadelClient, arguments: Mapping[str, Any]) -> ToolResult:
-    """Identify the service account and prove its key works, without printing it."""
+    """Identify the configured credential and prove it works, without printing it.
+
+    The service user id is *configuration*, not part of either credential: for
+    ``private_key_jwt`` it is the assertion's subject, for
+    ``client_credentials`` it is an optional identity hint. A client id may be
+    opaque, so this never uses it as a user id — with no configured user id the
+    answer says so instead of guessing.
+    """
+    del arguments
     settings = client._settings
-    payload = client.request("GET", f"/v2/users/{settings.user_id}", operation="zitadel_whoami")
+    payload: Any = None
+    lookup = "not_configured"
+    if settings.user_id:
+        payload = client.request("GET", f"/v2/users/{settings.user_id}", operation="zitadel_whoami")
+        lookup = "ok"
+    credentials = settings.client_credentials
     key = settings.key
     return ToolResult(
         {
             "instance": settings.api_origin,
+            "authenticationMethod": settings.auth_method,
             "serviceUserId": settings.user_id,
+            "serviceUserLookup": lookup,
             "keyId": settings.key_id,
             "keyFingerprint": key.fingerprint if key else None,
-            # What the credential actually proves: the assertion is signed for
-            # this origin, and the token asks for the ZITADEL API audience.
-            "assertionAudience": settings.assertion_audience,
+            "clientIdFingerprint": credentials.fingerprint if credentials else None,
+            # What the credential actually proves: a signed assertion for this
+            # origin, or a client-credentials grant to it, and a token that asks
+            # for the ZITADEL API audience.
+            "assertionAudience": settings.assertion_audience if key else None,
             "tokenScopes": ["openid", ZITADEL_API_AUDIENCE_SCOPE],
-            "user": project_user(payload.get("user", {})) if isinstance(payload, Mapping) else None,
+            "user": (
+                project_user(payload.get("user", {}))
+                if isinstance(payload, Mapping)
+                else None
+            ),
         }
     )
 
@@ -1183,8 +1204,9 @@ REGISTRY: tuple[Operation, ...] = (
         "zitadel_whoami",
         "read",
         "Identify the service account and instance.",
-        "Returns the configured instance origin, the service account id and the fingerprint "
-        "(not the key) of the loaded private key, plus the service account's own user object. "
+        "Returns the configured instance origin, the authentication method, the service "
+        "user id when one is configured (and that user's projection), and a short fingerprint "
+        "of the loaded credential — never the key, client id or secret. "
         "Use it to confirm which credential a deployment is using.",
         [],
         [],

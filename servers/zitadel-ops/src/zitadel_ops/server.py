@@ -53,7 +53,15 @@ from .approval import (
     sensitive_paths,
 )
 from .approval_store import ApprovalReplayStore
-from .client import AmbiguousWrite, ZitadelAPIError, ZitadelClient, ZitadelTransportError
+from .auth import TokenError
+from .client import (
+    AmbiguousWrite,
+    ZitadelAPIError,
+    ZitadelClient,
+    ZitadelTransportError,
+    sanitize,
+    settings_secrets_for,
+)
 from .gate import GateConfig, GateConfigError, classify, mcp_tool_names
 from .operations import (
     MAX_ITEMS_IN_RESULT,
@@ -131,6 +139,16 @@ class AuditSink:
                 handle.write(line + "\n")
         except OSError as exc:
             logger.error("audit sink write failed: %s", type(exc).__name__)
+
+
+def _scrub_credential_error(exc: BaseException, settings: ZitadelSettings) -> str:
+    """A provider failure message that cannot carry the credential.
+
+    ``sanitize`` removes the exact client id/secret as well as JWT/email shapes.
+    This is the single place the tool layer turns an exception into the text a
+    model will see, so the secret-free guarantee is not repeated per branch.
+    """
+    return sanitize(str(exc), limit=200, secrets=settings_secrets_for(settings))
 
 
 def _annotations(effect: str, *, irreversible: bool = False) -> ToolAnnotations:
@@ -285,6 +303,23 @@ def build_server(
         )
 
     async def dispatch(operation_name: str, arguments: dict[str, Any]) -> CallToolResult:
+        try:
+            return await _dispatch(operation_name, arguments)
+        except TokenError as exc:
+            # Last-resort net around the whole call: a credential failure raised
+            # anywhere below (including while preparing the client) becomes a
+            # structured, secret-free answer. An uncaught exception here would
+            # surface to the caller as an opaque transport-level tool error.
+            logger.warning("credential exchange failed for %s (%s)", operation_name, type(exc).__name__)
+            return _error(
+                "authentication_failed",
+                "the ZITADEL token endpoint refused this server's credential; "
+                "the current request was not sent",
+                detail=_scrub_credential_error(exc, settings),
+                authenticationMethod=settings.auth_method,
+            )
+
+    async def _dispatch(operation_name: str, arguments: dict[str, Any]) -> CallToolResult:
         operation = registry[operation_name]
         try:
             effect = classify(operation.name)
@@ -399,9 +434,21 @@ def build_server(
         started = clock()
         try:
             result = operation.handler(get_client(), supplied)
+        except TokenError as exc:
+            # A token exchange or refresh failed. Return a structured,
+            # secret-free error instead of allowing the exception to escape
+            # through the MCP transport.
+            _audit_write(operation, supplied, "authentication_error", None, approval_claims, started)
+            return _error(
+                "authentication_failed",
+                "the ZITADEL token endpoint refused this server's credential; "
+                "the current request was not sent",
+                detail=_scrub_credential_error(exc, settings),
+                authenticationMethod=settings.auth_method,
+            )
         except AmbiguousWrite as exc:
             _audit_write(operation, supplied, "ambiguous", None, approval_claims, started)
-            return _error("ambiguous", str(exc))
+            return _error("ambiguous", _scrub_credential_error(exc, settings))
         except ZitadelAPIError as exc:
             _audit_write(operation, supplied, "provider_error", exc.status, approval_claims, started)
             return _error(
@@ -416,7 +463,7 @@ def build_server(
             )
         except ZitadelTransportError as exc:
             _audit_write(operation, supplied, "transport_error", None, approval_claims, started)
-            return _error("transport_error", str(exc))
+            return _error("transport_error", _scrub_credential_error(exc, settings))
         except OperationError as exc:
             # ``supplied`` is already canonical here, so normalisation of a
             # known write cannot refuse at execution time; keep the fallback
@@ -455,7 +502,7 @@ def build_server(
                 "operation": operation.name,
                 "instance": settings.api_origin,
                 "digest": canonical_digest(operation.name, supplied),
-                "actor": settings.user_id,
+                "actor": settings.actor,
                 "approvalIssuer": (claims or {}).get("iss"),
                 "approvalNonce": (claims or {}).get("nonce"),
                 "outcome": outcome,

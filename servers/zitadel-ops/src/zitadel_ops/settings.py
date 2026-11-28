@@ -6,12 +6,20 @@ deployment rules this server exists to honour:
 * The instance URL is the **only** URL the server will ever contact. Every
   request path is built from :attr:`Settings.api_root`, which has no
   user-controlled component, so there is no "generic URL" tool to abuse.
-* That URL must be ``https://``. The service-account private key is signed
-  into an assertion; over plaintext both the assertion and the access token
-  would travel in the clear, so a non-HTTPS base is a startup error.
-* The private key comes from a file, never an environment value, and a
-  group/world-readable key file is a startup error. A wrong key produces a
-  fingerprint so the operator can compare it without the key entering a log.
+* That URL must be ``https://``. The service-account credential is exchanged
+  for a bearer token; over plaintext both the credential and the token would
+  travel in the clear, so a non-HTTPS base is a startup error.
+* Credentials come from files, never environment values, and a
+  group/world-readable file is a startup error. Two authentication methods are
+  supported, one credential file each, and exactly one may be configured:
+  ``private_key_jwt`` (the original RSA key file, the default when only that
+  file is present) and ``client_credentials`` (a JSON file with
+  ``client_id``/``client_secret``). ``ZITADEL_AUTH_METHOD`` is optional and
+  only has to be set to contradict—never to confirm—the file present.
+* The service user id is **separate** from the credential. It is required for
+  ``private_key_jwt`` (the assertion's ``iss``/``sub`` and whoami's read) and
+  optional for ``client_credentials``, where the client id may be opaque and
+  is not assumed to be a user id.
 * There is no field for the instance's admin password, so no code path can
   read one.
 """
@@ -26,18 +34,27 @@ from dataclasses import dataclass, field
 from typing import Mapping
 
 __all__ = [
+    "AUTH_CLIENT_CREDENTIALS",
+    "AUTH_PRIVATE_KEY_JWT",
+    "AUTH_METHODS",
+    "ClientCredentials",
     "DEFAULT_TIMEOUT",
+    "DEFAULT_USER_AGENT",
+    "ENV_AUTH_METHOD",
     "ENV_BASE_URL",
     "ENV_CA_BUNDLE",
+    "ENV_CLIENT_CREDENTIALS_FILE",
     "ENV_KEY_FILE",
     "ENV_MAX_PAGE_SIZE",
     "ENV_PRIVATE_KEY_FILE",
     "ENV_PROJECT_ID",
     "ENV_TIMEOUT",
+    "ENV_USER_AGENT",
     "ENV_USER_ID",
     "MAX_RESPONSE_BYTES",
     "ZitadelSettings",
     "SettingsError",
+    "load_client_credentials",
     "load_key_file",
     "load_settings",
 ]
@@ -49,6 +66,21 @@ ENV_KEY_FILE = "ZITADEL_KEY_ID"
 ENV_TIMEOUT = "ZITADEL_HTTP_TIMEOUT"
 ENV_MAX_PAGE_SIZE = "ZITADEL_MAX_PAGE_SIZE"
 ENV_CA_BUNDLE = "ZITADEL_CA_BUNDLE"
+ENV_AUTH_METHOD = "ZITADEL_AUTH_METHOD"
+ENV_CLIENT_CREDENTIALS_FILE = "ZITADEL_CLIENT_CREDENTIALS_FILE"
+#: Outbound User-Agent for the token and API clients. Some deployments sit
+#: behind a WAF that refuses non-browser agents; this is configurable so that
+#: can be handled explicitly, without this server claiming a browser is needed.
+ENV_USER_AGENT = "ZITADEL_USER_AGENT"
+
+AUTH_PRIVATE_KEY_JWT = "private_key_jwt"
+AUTH_CLIENT_CREDENTIALS = "client_credentials"
+AUTH_METHODS: tuple[str, ...] = (AUTH_PRIVATE_KEY_JWT, AUTH_CLIENT_CREDENTIALS)
+
+DEFAULT_USER_AGENT = "zitadel-ops-mcp"
+MAX_USER_AGENT_LENGTH = 200
+MAX_CLIENT_ID_LENGTH = 200
+MAX_CLIENT_SECRET_LENGTH = 4096
 
 #: Retired. Its only effect was to append a bare ``<project id>`` to the JWT
 #: assertion's ``aud``, which is not a documented ZITADEL audience (the docs
@@ -87,13 +119,38 @@ class KeyMaterial:
 
 
 @dataclass(frozen=True, repr=False)
+class ClientCredentials:
+    """An OAuth ``client_credentials`` pair, held in memory only.
+
+    The client id is an identifier, but it is still half of a credential and
+    has no diagnostic value that the fingerprint does not provide, so neither
+    value appears in ``repr`` or ``str``. The fingerprint is a short,
+    non-reversible digest of the client id: an operator can confirm *which*
+    client a process loaded without either value entering a log.
+    """
+
+    client_id: str
+    client_secret: str = field(repr=False)
+    fingerprint: str = ""
+
+    def __repr__(self) -> str:  # pragma: no cover - trivial
+        return f"ClientCredentials(client=<redacted>, fingerprint={self.fingerprint!r})"
+
+    __str__ = __repr__
+
+
+@dataclass(frozen=True, repr=False)
 class ZitadelSettings:
     """Resolved, immutable configuration for one server process."""
 
     base_url: str
-    user_id: str
-    private_key_file: str
-    key_id: str
+    #: The service account's ZITADEL user id. Required for
+    #: ``private_key_jwt`` (it is the assertion's ``iss``/``sub``), optional
+    #: for ``client_credentials`` because a client id may be opaque and is not
+    #: assumed to be a user id.
+    user_id: str | None
+    private_key_file: str | None = None
+    key_id: str | None = None
     request_timeout: float = DEFAULT_TIMEOUT
     max_page_size: int = DEFAULT_MAX_PAGE_SIZE
     max_response_bytes: int = MAX_RESPONSE_BYTES
@@ -101,18 +158,44 @@ class ZitadelSettings:
     #: self-hosted instance behind a private CA. ``None`` means the system trust
     #: store, and ``trust_env`` stays off either way so no proxy env is honoured.
     ca_bundle: str | None = None
-    #: Populated by :func:`load_settings`; ``None`` in tests that only need
-    #: the URL/audience.
+    auth_method: str = AUTH_PRIVATE_KEY_JWT
+    #: Populated by :func:`load_settings` for ``client_credentials`` only.
+    client_credentials: ClientCredentials | None = field(default=None, repr=False)
+    #: Outbound ``User-Agent`` for the token and API clients.
+    user_agent: str = DEFAULT_USER_AGENT
+    #: Populated by :func:`load_settings` for ``private_key_jwt`` only;
+    #: ``None`` in tests that only need the URL/audience.
     key: KeyMaterial | None = field(default=None, repr=False)
 
     def __repr__(self) -> str:  # pragma: no cover - trivial
+        if self.client_credentials is not None:
+            credential = f"client={self.client_credentials.fingerprint!r}"
+        else:
+            credential = f"key_id={self.key_id!r}"
         return (
-            f"ZitadelSettings(base_url={self.base_url!r}, user_id={self.user_id!r}, "
-            f"key_id={self.key_id!r}, "
+            f"ZitadelSettings(base_url={self.base_url!r}, auth_method={self.auth_method!r}, "
+            f"user_id={self.user_id!r}, {credential}, "
             f"request_timeout={self.request_timeout}, max_page_size={self.max_page_size})"
         )
 
     __str__ = __repr__
+
+    @property
+    def uses_client_credentials(self) -> bool:
+        return self.auth_method == AUTH_CLIENT_CREDENTIALS
+
+    @property
+    def actor(self) -> str:
+        """A non-secret audit identity for the configured credential.
+
+        The service user id when known; otherwise the credential class plus the
+        client fingerprint. Never a client id or secret.
+        """
+        if self.user_id:
+            return self.user_id
+        if self.client_credentials is not None:
+            return f"client_credentials:{self.client_credentials.fingerprint}"
+        return "unknown"
 
     @property
     def api_origin(self) -> str:
@@ -289,6 +372,145 @@ def _require_id(name: str, raw: str) -> str:
     return value
 
 
+def _credential_value(
+    payload: Mapping[str, object], name: str, alias: str, *, max_length: int, label: str
+) -> str:
+    """One credential field, accepting the snake_case or camelCase spelling.
+
+    A file that carries both spellings with different values is ambiguous and
+    refused: silently preferring one would mean the operator cannot tell which
+    credential the process uses. A rejection names the file and the field, never
+    the value, because the value is half a credential.
+    """
+    present = {key: payload[key] for key in (name, alias) if key in payload}
+    if not present:
+        raise SettingsError(
+            f"{label} is missing {name!r} (accepted spellings: {name!r}, {alias!r})"
+        )
+    values = set(present.values())
+    if len(values) > 1:
+        raise SettingsError(
+            f"{label} has conflicting {name!r} and {alias!r}; keep one spelling"
+        )
+    value = present[next(iter(present))]
+    if not isinstance(value, str):
+        raise SettingsError(f"{label} field {name!r} must be a string")
+    if value != value.strip():
+        raise SettingsError(
+            f"{label} field {name!r} has leading or trailing whitespace; "
+            "a credential must match byte for byte"
+        )
+    if not value:
+        raise SettingsError(f"{label} field {name!r} is empty")
+    if len(value) > max_length:
+        raise SettingsError(f"{label} field {name!r} is longer than {max_length} characters")
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in value):
+        raise SettingsError(
+            f"{label} field {name!r} contains a control character; a credential "
+            "must match byte for byte"
+        )
+    return value
+
+
+def load_client_credentials(path: str) -> ClientCredentials:
+    """Parse a ``{"client_id", "client_secret"}`` JSON file into validated material.
+
+    Same file posture as the private-key file: a regular file, mode 0600 or
+    stricter, read and parsed once at startup. Neither value ever appears in an
+    exception message; the fingerprint (a SHA-256 prefix of the client id) is
+    the only thing derived from it that can be printed.
+    """
+    raw = _read_private_file(path, label=ENV_CLIENT_CREDENTIALS_FILE)
+    try:
+        payload = json.loads(raw)
+    except ValueError as exc:
+        raise SettingsError(
+            f"{ENV_CLIENT_CREDENTIALS_FILE} is not JSON; expected "
+            '{"client_id": "...", "client_secret": "..."}'
+        ) from exc
+    if not isinstance(payload, dict):
+        raise SettingsError(f"{ENV_CLIENT_CREDENTIALS_FILE} must contain a JSON object")
+    client_id = _credential_value(
+        payload,
+        "client_id",
+        "clientId",
+        max_length=MAX_CLIENT_ID_LENGTH,
+        label=ENV_CLIENT_CREDENTIALS_FILE,
+    )
+    client_secret = _credential_value(
+        payload,
+        "client_secret",
+        "clientSecret",
+        max_length=MAX_CLIENT_SECRET_LENGTH,
+        label=ENV_CLIENT_CREDENTIALS_FILE,
+    )
+    return ClientCredentials(
+        client_id=client_id,
+        client_secret=client_secret,
+        fingerprint=hashlib.sha256(client_id.encode("utf-8")).hexdigest()[:16],
+    )
+
+
+def _user_agent(source: Mapping[str, str]) -> str:
+    raw = source.get(ENV_USER_AGENT)
+    if raw is None or not raw.strip():
+        return DEFAULT_USER_AGENT
+    value = raw.strip()
+    if len(value) > MAX_USER_AGENT_LENGTH:
+        raise SettingsError(f"{ENV_USER_AGENT} must be at most {MAX_USER_AGENT_LENGTH} characters")
+    # A CR/LF here would let a configuration value inject a header.
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in value):
+        raise SettingsError(f"{ENV_USER_AGENT} must not contain control characters")
+    return value
+
+
+def _auth_method(source: Mapping[str, str]) -> str:
+    """Resolve the authentication method, refusing ambiguity.
+
+    The method follows the credential file that is configured, because that is
+    what the file *is*: a private-key file can only be used for
+    ``private_key_jwt`` and a client-id/secret file only for
+    ``client_credentials``. So an existing private-key-jwt deployment keeps
+    working with no new variable, while configuring both files (or an explicit
+    ``ZITADEL_AUTH_METHOD`` that contradicts the file present) is a startup
+    error rather than a silent choice between two credentials.
+    """
+    raw = (source.get(ENV_AUTH_METHOD) or "").strip().lower()
+    key_file = (source.get(ENV_PRIVATE_KEY_FILE) or "").strip()
+    credentials_file = (source.get(ENV_CLIENT_CREDENTIALS_FILE) or "").strip()
+    if raw and raw not in AUTH_METHODS:
+        raise SettingsError(f"{ENV_AUTH_METHOD} must be one of {', '.join(AUTH_METHODS)}")
+    if raw == AUTH_CLIENT_CREDENTIALS and not credentials_file:
+        raise SettingsError(
+            f"{ENV_AUTH_METHOD}={AUTH_CLIENT_CREDENTIALS} requires "
+            f"{ENV_CLIENT_CREDENTIALS_FILE}; remove the variables or set the path "
+            f"(got {raw!r})"
+        )
+    if raw == AUTH_PRIVATE_KEY_JWT and not key_file:
+        raise SettingsError(
+            f"{ENV_AUTH_METHOD}={AUTH_PRIVATE_KEY_JWT} requires {ENV_PRIVATE_KEY_FILE}; "
+            f"remove the variables or set the path (got {raw!r})"
+        )
+    if key_file and credentials_file:
+        raise SettingsError(
+            f"{ENV_PRIVATE_KEY_FILE} and {ENV_CLIENT_CREDENTIALS_FILE} are both set; the two "
+            "authentication methods are alternatives, so keep exactly one credential file"
+        )
+    if raw == AUTH_CLIENT_CREDENTIALS and key_file:
+        raise SettingsError(
+            f"{ENV_AUTH_METHOD}={AUTH_CLIENT_CREDENTIALS} but {ENV_PRIVATE_KEY_FILE} is set; "
+            f"remove the key file and provide {ENV_CLIENT_CREDENTIALS_FILE}"
+        )
+    if raw == AUTH_PRIVATE_KEY_JWT and credentials_file:
+        raise SettingsError(
+            f"{ENV_AUTH_METHOD}={AUTH_PRIVATE_KEY_JWT} but {ENV_CLIENT_CREDENTIALS_FILE} is "
+            f"set; remove the file or set {ENV_AUTH_METHOD}={AUTH_CLIENT_CREDENTIALS}"
+        )
+    if raw:
+        return raw
+    return AUTH_CLIENT_CREDENTIALS if credentials_file else AUTH_PRIVATE_KEY_JWT
+
+
 def load_settings(env: Mapping[str, str] | None = None) -> ZitadelSettings:
     """Build :class:`ZitadelSettings` from the environment, failing closed."""
     source = os.environ if env is None else env
@@ -316,22 +538,42 @@ def load_settings(env: Mapping[str, str] | None = None) -> ZitadelSettings:
             "serves its API from the origin root"
         )
 
-    user_id = _require_id(ENV_USER_ID, source.get(ENV_USER_ID) or "")
+    auth_method = _auth_method(source)
+    user_agent = _user_agent(source)
+    configured_user_id = (source.get(ENV_USER_ID) or "").strip()
 
-    key_file = (source.get(ENV_PRIVATE_KEY_FILE) or "").strip()
-    if not key_file:
-        raise SettingsError(
-            f"{ENV_PRIVATE_KEY_FILE} is required: the service-account key must be "
-            "provided as a file, not as an environment value"
-        )
-    key = load_key_file(key_file)
-    if key.user_id != user_id:
-        raise SettingsError(
-            f"{ENV_USER_ID} ({user_id}) does not match the key file's userId; "
-            "signing an assertion for one user with another user's key always fails"
-        )
+    key = None
+    key_file: str | None = None
+    key_id: str | None = None
+    credentials: ClientCredentials | None = None
 
-    key_id = (source.get(ENV_KEY_FILE) or "").strip() or key.key_id
+    if auth_method == AUTH_CLIENT_CREDENTIALS:
+        credentials_file = (source.get(ENV_CLIENT_CREDENTIALS_FILE) or "").strip()
+        if not credentials_file:
+            raise SettingsError(
+                f"{ENV_CLIENT_CREDENTIALS_FILE} is required for {ENV_AUTH_METHOD}="
+                f"{AUTH_CLIENT_CREDENTIALS}: the client id and secret must come from a "
+                "file, not from environment values"
+            )
+        credentials = load_client_credentials(credentials_file)
+        # The service user id is an identity hint, not part of the credential:
+        # a client id may be opaque, so it is never derived from the file.
+        user_id = _require_id(ENV_USER_ID, configured_user_id) if configured_user_id else None
+    else:
+        user_id = _require_id(ENV_USER_ID, configured_user_id)
+        key_file = (source.get(ENV_PRIVATE_KEY_FILE) or "").strip()
+        if not key_file:
+            raise SettingsError(
+                f"{ENV_PRIVATE_KEY_FILE} is required: the service-account key must be "
+                "provided as a file, not as an environment value"
+            )
+        key = load_key_file(key_file)
+        if key.user_id != user_id:
+            raise SettingsError(
+                f"{ENV_USER_ID} ({user_id}) does not match the key file's userId; "
+                "signing an assertion for one user with another user's key always fails"
+            )
+        key_id = (source.get(ENV_KEY_FILE) or "").strip() or key.key_id
 
     ca_bundle = (source.get(ENV_CA_BUNDLE) or "").strip() or None
     if ca_bundle is not None and not os.path.isfile(ca_bundle):
@@ -378,5 +620,8 @@ def load_settings(env: Mapping[str, str] | None = None) -> ZitadelSettings:
         request_timeout=_float(ENV_TIMEOUT, DEFAULT_TIMEOUT),
         max_page_size=_int(ENV_MAX_PAGE_SIZE, DEFAULT_MAX_PAGE_SIZE),
         ca_bundle=ca_bundle,
+        auth_method=auth_method,
+        client_credentials=credentials,
+        user_agent=user_agent,
         key=key,
     )

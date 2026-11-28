@@ -1,0 +1,48 @@
+# ZITADEL MCP: separate private read-only service; do not expose host ports.
+services:
+  zitadel-ops-mcp:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.zitadel-ops
+    image: custom-mcp/zitadel-ops:local
+    restart: unless-stopped
+    expose: ["8080"]
+    environment:
+      MCP_HTTP_HOST: "0.0.0.0"
+      MCP_HTTP_PORT: "8080"
+      MCP_HTTP_PATH: "/mcp"
+      MCP_HTTP_ALLOWED_HOSTS: "zitadel-ops-mcp,127.0.0.1"
+      MCP_HTTP_AUTH_TOKEN_FILE: "/run/secrets/zitadel_mcp_token"
+      ZITADEL_BASE_URL: "${ZITADEL_BASE_URL:?set the ZITADEL issuer}"
+      ZITADEL_SERVICE_USER_ID: "${ZITADEL_SERVICE_USER_ID:-}"
+      ZITADEL_CLIENT_CREDENTIALS_FILE: "/run/secrets/zitadel_client_credentials.json"
+      ZITADEL_MCP_MODE: "read"
+    secrets:
+      - zitadel_mcp_token
+      - zitadel_client_credentials.json
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=8m"]
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    user: "10001:10001"
+    networks:
+      coolify:
+        aliases: ["zitadel-ops-mcp"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket,sys; s=socket.socket(); s.settimeout(3); sys.exit(0 if s.connect_ex(('127.0.0.1',8080))==0 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+networks:
+  coolify:
+    external: true
+    name: coolify
+secrets:
+  zitadel_mcp_token:
+    file: "${ZITADEL_MCP_TOKEN_FILE:?set private MCP endpoint token file}"
+  zitadel_client_credentials.json:
+    file: "${ZITADEL_CLIENT_CREDENTIALS_HOST_FILE:?set dedicated client credentials file}"

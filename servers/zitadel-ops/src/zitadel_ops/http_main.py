@@ -7,8 +7,10 @@ secret-free line on stderr:
    an independent approval source (the gate refuses ``approval=none`` and the
    retired shared-HMAC scheme with ``apply``).
 2. Operation set: every implemented operation must be classified.
-3. ZITADEL settings: https-only origin, numeric service-account id, private key
-   file owned strictly, key not expired.
+3. ZITADEL settings: https-only origin; either a service user id and RSA key
+   file for ``private_key_jwt``, or a protected client-id/secret file for
+   ``client_credentials``. The method may be specified with
+   ``ZITADEL_AUTH_METHOD`` or inferred from the configured credential file.
 4. Approval trust material: an approver issuer plus the approver's **public**
    key. Writes need a durable replay store (``ZITADEL_MCP_APPROVAL_STORE_DIR``)
    on storage shared by every replica; without it the server refuses to start
@@ -116,8 +118,8 @@ def main() -> None:
         audit=AuditSink(audit_path),
     )
     logger.info(
-        "serving %s on %s:%s%s (mode=%s, approval=%s, instance=%s, service_user=%s, "
-        "key_fingerprint=%s, audit=%s, replay_store=%s)",
+        "serving %s on %s:%s%s (mode=%s, approval=%s, instance=%s, auth=%s, service_user=%s, "
+        "credential_fingerprint=%s, audit=%s, replay_store=%s)",
         SERVER_NAME,
         serve_config.host,
         serve_config.port,
@@ -125,8 +127,9 @@ def main() -> None:
         gate.mode,
         gate.approval,
         settings.api_origin,
-        settings.user_id,
-        settings.key.fingerprint if settings.key else "none",
+        settings.auth_method,
+        settings.user_id or "unset",
+        settings.actor,
         "on" if audit_path else "off",
         (replay_store.describe()["directory"] if replay_store else "none"),
     )

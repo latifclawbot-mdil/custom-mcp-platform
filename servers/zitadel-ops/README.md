@@ -2,16 +2,19 @@
 
 One MCP server that reads and writes a single self-hosted ZITADEL instance
 (target deployment: ZITADEL 4.20.5 behind `https://<instance>`), authenticated as
-a ZITADEL **service account** with a private-key JWT assertion, and gated so that
-**every write needs an approval this server cannot produce**.
+a ZITADEL **service account** (private-key JWT, or client credentials), and
+gated so that **every write needs an approval this server cannot produce**.
 
-Status: **new, unreleased, never deployed.** No credential has been used against
-a real ZITADEL instance and no real write has been sent. The API shapes come
+Status: **new, unreleased, never deployed by this repository.** The API shapes come
 from the **v4.20.5** protobufs, the route liveness from unauthenticated status
 probes (the two old REST routes return 404; the Connect routes return 401), and
 behaviour from a fake that serves real HTTPS and verifies real RS256 assertions
-(`tests/fake_zitadel.py`). See [`docs/limitations.md`](docs/limitations.md) for
-what that does and does not prove.
+and real HTTP Basic client-credential exchanges (`tests/fake_zitadel.py`). No
+real write has been sent by this server. A real-credential read-only check of
+the *credential exchange and the read endpoints* was performed out of band; the
+write paths, the field-level request bodies and the approval flow remain
+verified only against the fake. See [`docs/limitations.md`](docs/limitations.md)
+for what that does and does not prove.
 
 ## What it can do
 
@@ -19,7 +22,7 @@ Reads (advertised in both modes):
 
 | Tool | Effect | Calls |
 | --- | --- | --- |
-| `zitadel_whoami` | read | `GET /v2/users/{service_user_id}` — proves the key works, prints its fingerprint, never the key |
+| `zitadel_whoami` | read | `GET /v2/users/{service_user_id}` when a user id is configured — prints credential fingerprints, never the key, client id or secret |
 | `zitadel_health` | read | `GET /.well-known/openid-configuration` — no auth; compares issuer to the configured origin |
 | `zitadel_list_capabilities` | read | none — the implemented/not-implemented list, generated from the registry |
 | `zitadel_list_users` | read | `POST /v2/users` with optional email / username / org / state filters |
@@ -66,7 +69,12 @@ server, not a ZITADEL admin console.
 
 ## Authentication to ZITADEL
 
-Service-account **JWT profile** (RFC 7523), the documented machine credential:
+Two documented service-account methods, selected by the credential file present.
+Each keeps the other's guarantees: the token is cached in memory until 60 s
+before expiry, redirects are never followed, and no proxy from the environment
+is honoured.
+
+**Private key JWT (default, `private_key_jwt`)** — RFC 7523:
 
 1. `POST /oauth/v2/token` with
    `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`,
@@ -79,19 +87,42 @@ Service-account **JWT profile** (RFC 7523), the documented machine credential:
    origin and nothing else (no path, no project id), lifetime 300 s, `kid` is
    the key id. A project is not an assertion audience; project audiences are
    requested through the `:aud` scope on the token request.
-3. The access token is cached in memory until 60 s before expiry.
 
-No password path exists. The key is read from a file (mode must be 0600 or
-stricter), never from an environment variable, and never returned or logged.
+**Client credentials (`client_credentials`)** — for a service user whose
+credential is a client id and secret
+([docs](https://zitadel.com/docs/guides/integrate/service-accounts/client-credentials)):
+
+1. `POST /oauth/v2/token` with `grant_type=client_credentials` and
+   `scope=openid urn:zitadel:iam:org:project:id:zitadel:aud`.
+2. The client authenticates with `client_secret_basic`: the `Authorization`
+   header is `Basic base64(formUrlEncode(client_id) + ":" +
+   formUrlEncode(client_secret))`. Both values are form-urlencoded *before*
+   base64; base64ing the raw pair is the common mistake and ZITADEL rejects it
+   for any id containing `@`. The pair is **never** sent in the body.
+3. The client id is treated as **opaque**. It is not a user id, and this server
+   never uses it as one, so `zitadel_whoami` reports
+   `serviceUserId: null` / `serviceUserLookup: "not_configured"` unless
+   `ZITADEL_SERVICE_USER_ID` is set. Setting it adds the user's own projection
+   to whoami; it does not change how the credential is exchanged.
+
+No password path exists. Both credential files must be mode 0600 or stricter,
+are read once at startup, are never returned or logged, and are redacted (by
+exact value, as well as by shape) from provider error text. Errors carry the
+HTTP status and the OAuth `error` code only; a token-endpoint failure is
+reported as a structured `authentication_failed` result, never as an opaque
+tool error.
 
 ## Configuration
 
 | Variable | Required | Meaning |
 | --- | --- | --- |
 | `ZITADEL_BASE_URL` | yes | `https://` origin of the instance only; no path, query or credentials. `http://` is refused at startup. |
-| `ZITADEL_SERVICE_USER_ID` | yes | numeric service-account user id |
-| `ZITADEL_PRIVATE_KEY_FILE` | yes | the Console-downloaded service-account JSON key (`{"type","keyId","key","userId"}`) |
+| `ZITADEL_PRIVATE_KEY_FILE` | for `private_key_jwt` | the Console-downloaded service-account JSON key (`{"type","keyId","key","userId"}`) |
+| `ZITADEL_CLIENT_CREDENTIALS_FILE` | for `client_credentials` | protected JSON file `{"client_id": "...", "client_secret": "..."}` (`clientId`/`clientSecret` also accepted) |
+| `ZITADEL_AUTH_METHOD` | no | `private_key_jwt` or `client_credentials`. Optional: the credential file selects the method. Set it only when it agrees with the file present; a contradiction, or both files, is a startup error. |
+| `ZITADEL_SERVICE_USER_ID` | for `private_key_jwt`; optional for `client_credentials` | numeric service-account user id. Required as the assertion's `iss`/`sub` for `private_key_jwt`; optional in `client_credentials`, where it only adds the user's own projection to `zitadel_whoami` (the client id is never used as a user id) |
 | `ZITADEL_KEY_ID` | no | override the `kid` from the key file |
+| `ZITADEL_USER_AGENT` | no | outbound `User-Agent` (default `zitadel-ops-mcp`). Configurable for deployments whose edge refuses non-browser agents; this server does not need one. CR/LF are refused. |
 | `ZITADEL_PROJECT_ID` | **removed** | setting it is a startup error; a project id in the assertion `aud` is not a documented ZITADEL audience |
 | `ZITADEL_CA_BUNDLE` | for private CAs | PEM bundle to verify the instance's TLS certificate |
 | `ZITADEL_HTTP_TIMEOUT`, `ZITADEL_MAX_PAGE_SIZE` | no | 20 s, 100 |
@@ -187,7 +218,7 @@ servers/zitadel-ops/
   pyproject.toml
   src/zitadel_ops/
     settings.py     configuration, key-file parsing, fail-closed rules
-    auth.py         RS256 assertion + token cache
+    auth.py         RS256 assertion / client-credentials Basic auth + token cache
     client.py       fixed-origin HTTPS client, redirect/proxy refusal, sanitized errors
     gate.py         effect classification, mode/approval gate, denied operations
     approval.py     approval verification (public key only; no HMAC mode)

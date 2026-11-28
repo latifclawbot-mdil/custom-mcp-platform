@@ -46,11 +46,33 @@ platform's other writers.
 
 ## Environment (values, not secrets)
 
+Private-key JWT (the original deployment shape):
+
 ```
 ZITADEL_BASE_URL=https://<instance>
 ZITADEL_SERVICE_USER_ID=<numeric id>
 ZITADEL_PRIVATE_KEY_FILE=/run/secrets/zitadel-sa-key.json
 ZITADEL_MCP_MODE=apply
+```
+
+Client credentials (when the dedicated service user was issued a client id and
+secret instead of a key — the file is the only credential source):
+
+```
+ZITADEL_BASE_URL=https://<instance>
+ZITADEL_CLIENT_CREDENTIALS_FILE=/run/secrets/zitadel-provisioner-client.json
+# Optional. A client id is opaque and is never used as a user id; setting this
+# only makes zitadel_whoami read that user as a final proof of access.
+ZITADEL_SERVICE_USER_ID=<numeric id of the service user>
+ZITADEL_MCP_MODE=read
+```
+
+The credentials file is `{"client_id": "...", "client_secret": "..."}`, owned by
+`10001:10001`, mode `0400` (the server refuses anything group/other-accessible).
+
+Shared, in both shapes:
+
+```
 ZITADEL_MCP_APPROVAL=signed
 ZITADEL_MCP_APPROVER_ISSUER=approver@<org>
 ZITADEL_MCP_APPROVER_PUBLIC_KEY_FILE=/etc/zitadel-ops/approver.pub
@@ -60,6 +82,11 @@ MCP_HTTP_AUTH_TOKEN_FILE=/run/secrets/mcp-http-token
 MCP_HTTP_ALLOWED_HOSTS=zitadel-ops,127.0.0.1
 ZITADEL_CA_BUNDLE=/etc/zitadel-ops/ca.pem   # only if the instance uses a private CA
 ```
+
+Only one credential file may be set. Setting both, or setting
+`ZITADEL_AUTH_METHOD` to a method that contradicts the file present, is a
+startup refusal. `ZITADEL_USER_AGENT` is optional and only needed if the edge
+refuses the default agent.
 
 Start in `ZITADEL_MCP_MODE=read` first; switch to `apply` after the read tools
 are verified against the real instance.
