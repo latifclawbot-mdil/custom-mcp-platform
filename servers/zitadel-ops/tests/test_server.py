@@ -38,6 +38,11 @@ class FakeClient:
         self.corrupt_create_id = None
         self.corrupt_application_id = None
         self.secret = "fake-machine-secret-0123456789abcdef"
+        #: What ``CreateApplication`` issues as an API client secret; tests set it
+        #: to model a provider that returns a different (or the same) value.
+        self.application_secret = "app-secret-xyz"
+        #: What ``GenerateClientSecret`` issues (a rotation).
+        self.rotated_secret = "app-secret-rotated"
         self._settings = ZitadelSettings(
             base_url=ORIGIN,
             user_id=SERVICE_USER,
@@ -123,9 +128,9 @@ class FakeClient:
         if method == "ListAuthorizations":
             return {"pagination": {"totalResult": 0}, "authorizations": []}
         if method == "CreateApplication":
-            return {"applicationId": self.corrupt_application_id or "500000000000000001", "apiConfiguration": {"clientId": "500000000000000001@ZITADEL", "clientSecret": "app-secret-xyz"}}
+            return {"applicationId": self.corrupt_application_id or "500000000000000001", "apiConfiguration": {"clientId": "500000000000000001@ZITADEL", "clientSecret": self.application_secret}}
         if method == "GenerateClientSecret":
-            return {"clientSecret": "app-secret-rotated"}
+            return {"clientSecret": self.rotated_secret}
         if method == "GetApplication":
             return {"application": {"applicationId": body.get("applicationId"), "projectId": "300000000000000001", "name": "ci-client"}}
         if method == "CreateAuthorization":

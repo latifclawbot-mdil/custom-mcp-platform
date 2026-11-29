@@ -87,7 +87,7 @@ def main() -> None:
         # secret sink does not serve the secret-returning writes; the advertised
         # set is what this process can actually serve.
         assert_servable(
-            mcp_tool_names(gate, secret_sink=settings.secret_sink is not None), gate
+            mcp_tool_names(gate, secret_sink=settings.delivers_secrets), gate
         )
         verifier = load_approval_verifier() if gate.requires_signed_approval else None
         replay_store = None
@@ -133,7 +133,7 @@ def main() -> None:
         )
     logger.info(
         "serving %s on %s:%s%s (mode=%s, approval=%s, instance=%s, auth=%s, service_user=%s, "
-        "credential_fingerprint=%s, audit=%s, replay_store=%s, secret_sink=%s)",
+        "credential_fingerprint=%s, audit=%s, replay_store=%s, secret_delivery=%s)",
         SERVER_NAME,
         serve_config.host,
         serve_config.port,
@@ -146,7 +146,11 @@ def main() -> None:
         settings.actor,
         "on" if audit_path else "off",
         (replay_store.describe()["directory"] if replay_store else "none"),
-        settings.secret_sink.describe() if settings.secret_sink else "none",
+        (
+            "destinations=" + ",".join(settings.secret_destinations.names())
+            if settings.secret_destinations is not None
+            else (settings.secret_sink.describe() if settings.secret_sink else "none")
+        ),
     )
     serve(server, config, serve_config)
 

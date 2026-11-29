@@ -73,6 +73,27 @@ def _user_epoch(seq: int) -> _dt.datetime:
     return _DAY_BASE + _dt.timedelta(seconds=seq * 2)
 
 
+def _text_matches(value: str, needle: str, method: str) -> bool:
+    """``zitadel.filter.v2.TextFilterMethod`` for the role list filters."""
+    if method == "TEXT_FILTER_METHOD_EQUALS":
+        return value == needle
+    if method == "TEXT_FILTER_METHOD_EQUALS_IGNORE_CASE":
+        return value.lower() == needle.lower()
+    if method == "TEXT_FILTER_METHOD_STARTS_WITH":
+        return value.startswith(needle)
+    if method == "TEXT_FILTER_METHOD_STARTS_WITH_IGNORE_CASE":
+        return value.lower().startswith(needle.lower())
+    if method == "TEXT_FILTER_METHOD_CONTAINS":
+        return needle in value
+    if method == "TEXT_FILTER_METHOD_CONTAINS_IGNORE_CASE":
+        return needle.lower() in value.lower()
+    if method == "TEXT_FILTER_METHOD_ENDS_WITH":
+        return value.endswith(needle)
+    if method == "TEXT_FILTER_METHOD_ENDS_WITH_IGNORE_CASE":
+        return value.lower().endswith(needle.lower())
+    return False
+
+
 class _State:
     def __init__(self) -> None:
         self.lock = threading.Lock()
@@ -148,10 +169,26 @@ class _State:
                 "state": "PROJECT_STATE_ACTIVE",
                 "projectRoleAssertion": False,
                 "authorizationRequired": False,
+                # Contract-backed v4.20.5 Project fields the fake models so a
+                # projection can be checked against a full provider object.
+                "projectAccessRequired": False,
+                "privateLabelingSetting": "PRIVATE_LABELING_SETTING_UNSPECIFIED",
+                "creationDate": _fmt(_user_epoch(3)),
+                "changeDate": _fmt(_user_epoch(4)),
             }
         ]
+        #: Project roles per project id: ``{projectId: {roleKey: role}}``.
+        self.project_roles: dict[str, dict[str, dict[str, Any]]] = {}
         self.applications: dict[str, dict[str, Any]] = {}
         self.authorizations: list[dict[str, Any]] = []
+        #: Key and PAT stores, keyed by id, in ``user/v2/key.proto`` and
+        #: ``user/v2/pat.proto`` shape. ``expires_in_past`` makes an issue call
+        #: answer with an expiry that is already behind, so a test can prove the
+        #: server refuses rather than silently accepting a dead credential.
+        self.keys: dict[str, dict[str, Any]] = {}
+        self.pats: dict[str, dict[str, Any]] = {}
+        self.issued_key_documents: list[str] = []
+        self.issued_pats: list[str] = []
         #: Every client secret the fake has issued, so a test can assert none
         #: of them reached a log or an audit line.
         self.secrets: list[str] = []
@@ -307,9 +344,36 @@ def _make_handler(state: _State, service_user_id: str, public_keys: dict[str, st
                 self._create_user(body)
                 return
             if path == "/v2/organizations/_search":
+                try:
+                    payload = json.loads(body or b"{}")
+                except ValueError:
+                    self._json(400, {"code": 3, "message": "invalid body"})
+                    return
                 with state.lock:
                     orgs = list(state.orgs)
+                # v4.20.5 ``org/v2/query.proto``: SearchQuery.id_query →
+                # ``{idQuery: {id}}``. Honoured here so a server that verified a
+                # create by id would not "find" an unrelated row.
+                for query in payload.get("queries") or []:
+                    wanted = (query.get("idQuery") or {}).get("id")
+                    if wanted:
+                        orgs = [o for o in orgs if o["id"] == wanted]
+                    name_query = query.get("nameQuery") or {}
+                    if name_query.get("name"):
+                        orgs = [o for o in orgs if o["name"] == name_query["name"]]
                 self._json(200, {"details": {"totalResult": len(orgs)}, "result": orgs})
+                return
+            if path == "/v2/organizations":
+                self._create_organization(body)
+                return
+            if path == "/v2/users/keys/search":
+                self._search_keys(body)
+                return
+            if path == "/v2/users/pats/search":
+                self._search_pats(body)
+                return
+            if path.startswith("/v2/organizations/") and path.count("/") == 3:
+                self._update_organization(path.rsplit("/", 1)[-1], body)
                 return
             # -- Connect services (ZITADEL v4) ---------------------------
             if path.startswith("/zitadel."):
@@ -326,6 +390,12 @@ def _make_handler(state: _State, service_user_id: str, public_keys: dict[str, st
                 return
             if path.startswith("/v2/users/") and path.endswith("/secret"):
                 self._add_machine_secret(path[len("/v2/users/"):-len("/secret")])
+                return
+            if path.startswith("/v2/users/") and path.endswith("/keys"):
+                self._add_key(path[len("/v2/users/"):-len("/keys")], body)
+                return
+            if path.startswith("/v2/users/") and path.endswith("/pats"):
+                self._add_pat(path[len("/v2/users/"):-len("/pats")], body)
                 return
             self._json(404, {"code": 5, "message": "not found"})
 
@@ -391,6 +461,21 @@ def _make_handler(state: _State, service_user_id: str, public_keys: dict[str, st
                         projects = [p for p in projects if p["organizationId"] == org]
                 limit = int((payload.get("pagination") or {}).get("limit") or 100)
                 self._json(200, {"pagination": {"totalResult": len(projects), "appliedLimit": limit}, "projects": projects[:limit]})
+                return
+            if path == "/zitadel.project.v2.ProjectService/GetProject":
+                self._get_project(payload)
+                return
+            if path == "/zitadel.project.v2.ProjectService/CreateProject":
+                self._create_project(payload)
+                return
+            if path == "/zitadel.project.v2.ProjectService/UpdateProject":
+                self._update_project(payload)
+                return
+            if path == "/zitadel.project.v2.ProjectService/AddProjectRole":
+                self._add_project_role(payload)
+                return
+            if path == "/zitadel.project.v2.ProjectService/ListProjectRoles":
+                self._list_project_roles(payload)
                 return
             if path == "/zitadel.application.v2.ApplicationService/ListApplications":
                 with state.lock:
@@ -632,6 +717,424 @@ def _make_handler(state: _State, service_user_id: str, public_keys: dict[str, st
                 user["machine"]["hasSecret"] = True
             self._json(200, {"creationDate": _fmt(_user_epoch(20)), "clientSecret": secret})
 
+        # -- project service (contract checks mirror the v4.20.5 protos) --
+        def _get_project(self, payload: dict[str, Any]) -> None:
+            with state.lock:
+                project = next(
+                    (p for p in state.projects if p["projectId"] == str(payload.get("projectId"))),
+                    None,
+                )
+            if project is None:
+                self._json(404, {"code": "not_found", "message": "project not found"})
+                return
+            self._json(200, {"project": project})
+
+        def _create_project(self, payload: dict[str, Any]) -> None:
+            failure = state.connect_failures.get("CreateProject")
+            if failure is not None:
+                status, body = failure
+                self._json(status, body)
+                return
+            # CreateProjectRequest v4.20.5: organization_id and name REQUIRED
+            # (min_len 1, max_len 200); project_id optional (min_len 1, max_len
+            # 200; "If omitted, the system will generate a unique ID"); three
+            # bools; private_labeling_setting enum values 0..2.
+            organization_id = payload.get("organizationId")
+            name = payload.get("name")
+            requested_id = payload.get("projectId")
+            booleans = ("projectRoleAssertion", "authorizationRequired", "projectAccessRequired")
+            unknown = set(payload) - {"organizationId", "projectId", "name", *booleans, "privateLabelingSetting"}
+            if unknown:
+                # A Connect server rejects an unknown field in a request
+                # message; so does this fake, rather than ignoring it.
+                self._json(400, {"code": "invalid_argument", "message": f"unknown field(s): {sorted(unknown)}"})
+                return
+            if not isinstance(organization_id, str) or not 1 <= len(organization_id) <= 200:
+                self._json(400, {"code": "invalid_argument", "message": "organization_id: value length must be between 1 and 200"})
+                return
+            if not isinstance(name, str) or not 1 <= len(name) <= 200:
+                self._json(400, {"code": "invalid_argument", "message": "name: value length must be between 1 and 200"})
+                return
+            if requested_id is not None and (not isinstance(requested_id, str) or not 1 <= len(requested_id) <= 200):
+                self._json(400, {"code": "invalid_argument", "message": "project_id: value length must be between 1 and 200"})
+                return
+            for key in booleans:
+                if key in payload and not isinstance(payload[key], bool):
+                    self._json(400, {"code": "invalid_argument", "message": f"{key}: expected boolean"})
+                    return
+            label = payload.get("privateLabelingSetting")
+            allowed = {
+                "PRIVATE_LABELING_SETTING_UNSPECIFIED",
+                "PRIVATE_LABELING_SETTING_ENFORCE_PROJECT_RESOURCE_OWNER_POLICY",
+                "PRIVATE_LABELING_SETTING_ALLOW_LOGIN_USER_RESOURCE_OWNER_POLICY",
+            }
+            if label is not None and label not in allowed:
+                self._json(400, {"code": "invalid_argument", "message": "private_labeling_setting: unknown enum value"})
+                return
+            with state.lock:
+                if not any(org["id"] == organization_id for org in state.orgs):
+                    self._json(404, {"code": "not_found", "message": "organization not found"})
+                    return
+                if requested_id is not None and any(p["projectId"] == requested_id for p in state.projects):
+                    self._json(409, {"code": "already_exists", "message": "project already exists"})
+                    return
+                seq = state.next_seq
+                state.next_seq += 1
+                project_id = requested_id or f"30000000000{seq:07d}"
+                project = {
+                    "projectId": project_id,
+                    "organizationId": organization_id,
+                    "name": name,
+                    "state": "PROJECT_STATE_ACTIVE",
+                    "projectRoleAssertion": bool(payload.get("projectRoleAssertion")),
+                    "authorizationRequired": bool(payload.get("authorizationRequired")),
+                    "projectAccessRequired": bool(payload.get("projectAccessRequired")),
+                    "privateLabelingSetting": label or "PRIVATE_LABELING_SETTING_UNSPECIFIED",
+                    "creationDate": _fmt(_user_epoch(seq)),
+                }
+                state.projects.append(project)
+            # CreateProjectResponse: {project_id, creation_date} only.
+            self._json(200, {"projectId": project_id, "creationDate": project["creationDate"]})
+
+        def _update_project(self, payload: dict[str, Any]) -> None:
+            failure = state.connect_failures.get("UpdateProject")
+            if failure is not None:
+                status, body = failure
+                self._json(status, body)
+                return
+            project_id = payload.get("projectId")
+            if not isinstance(project_id, str) or not 1 <= len(project_id) <= 200:
+                self._json(400, {"code": "invalid_argument", "message": "project_id: value length must be between 1 and 200"})
+                return
+            optional_strings = {"name": 200}
+            optional_bools = ("projectRoleAssertion", "authorizationRequired", "projectAccessRequired")
+            unknown = set(payload) - {"projectId", "name", *optional_bools, "privateLabelingSetting"}
+            if unknown:
+                self._json(400, {"code": "invalid_argument", "message": f"unknown field(s): {sorted(unknown)}"})
+                return
+            # Presence, not truthiness: an omitted optional field means "leave
+            # unchanged" in v4.20.5, which the proto encodes as field presence.
+            for key, max_len in optional_strings.items():
+                if key in payload:
+                    value = payload[key]
+                    if not isinstance(value, str) or not 1 <= len(value) <= max_len:
+                        self._json(400, {"code": "invalid_argument", "message": f"{key}: value length must be between 1 and {max_len}"})
+                        return
+            for key in optional_bools:
+                if key in payload and not isinstance(payload[key], bool):
+                    self._json(400, {"code": "invalid_argument", "message": f"{key}: expected boolean"})
+                    return
+            if "privateLabelingSetting" in payload and payload["privateLabelingSetting"] not in {
+                "PRIVATE_LABELING_SETTING_UNSPECIFIED",
+                "PRIVATE_LABELING_SETTING_ENFORCE_PROJECT_RESOURCE_OWNER_POLICY",
+                "PRIVATE_LABELING_SETTING_ALLOW_LOGIN_USER_RESOURCE_OWNER_POLICY",
+            }:
+                self._json(400, {"code": "invalid_argument", "message": "private_labeling_setting: unknown enum value"})
+                return
+            with state.lock:
+                project = next((p for p in state.projects if p["projectId"] == project_id), None)
+                if project is None:
+                    self._json(404, {"code": "not_found", "message": "project not found"})
+                    return
+                for key in ("name", *optional_bools, "privateLabelingSetting"):
+                    if key in payload:
+                        project[key] = payload[key]
+                seq = state.next_seq
+                state.next_seq += 1
+                project["changeDate"] = _fmt(_user_epoch(seq))
+            self._json(200, {"changeDate": project["changeDate"]})
+
+        def _add_project_role(self, payload: dict[str, Any]) -> None:
+            failure = state.connect_failures.get("AddProjectRole")
+            if failure is not None:
+                status, body = failure
+                self._json(status, body)
+                return
+            unknown = set(payload) - {"projectId", "roleKey", "displayName", "group"}
+            if unknown:
+                self._json(400, {"code": "invalid_argument", "message": f"unknown field(s): {sorted(unknown)}"})
+                return
+            project_id = payload.get("projectId")
+            role_key = payload.get("roleKey")
+            display_name = payload.get("displayName")
+            group = payload.get("group")
+            if not isinstance(project_id, str) or not 1 <= len(project_id) <= 200:
+                self._json(400, {"code": "invalid_argument", "message": "project_id: value length must be between 1 and 200"})
+                return
+            if not isinstance(role_key, str) or not 1 <= len(role_key) <= 200:
+                self._json(400, {"code": "invalid_argument", "message": "role_key: value length must be between 1 and 200"})
+                return
+            if not isinstance(display_name, str) or not 1 <= len(display_name) <= 200:
+                self._json(400, {"code": "invalid_argument", "message": "display_name: value length must be between 1 and 200"})
+                return
+            if group is not None and (not isinstance(group, str) or len(group) > 200):
+                self._json(400, {"code": "invalid_argument", "message": "group: value length must be at most 200"})
+                return
+            with state.lock:
+                if not any(p["projectId"] == project_id for p in state.projects):
+                    self._json(404, {"code": "not_found", "message": "project not found"})
+                    return
+                roles = state.project_roles.setdefault(project_id, {})
+                if role_key in roles:
+                    # "The key must be unique within the project."
+                    self._json(409, {"code": "already_exists", "message": "role key already exists"})
+                    return
+                seq = state.next_seq
+                state.next_seq += 1
+                role = {
+                    "projectId": project_id,
+                    "key": role_key,
+                    "displayName": display_name,
+                    "group": group or "",
+                    "creationDate": _fmt(_user_epoch(seq)),
+                }
+                roles[role_key] = role
+            self._json(200, {"creationDate": role["creationDate"]})
+
+        def _list_project_roles(self, payload: dict[str, Any]) -> None:
+            project_id = payload.get("projectId")
+            unknown = set(payload) - {"projectId", "pagination", "sortingColumn", "filters"}
+            if unknown:
+                self._json(400, {"code": "invalid_argument", "message": f"unknown field(s): {sorted(unknown)}"})
+                return
+            if not isinstance(project_id, str) or not 1 <= len(project_id) <= 200:
+                self._json(400, {"code": "invalid_argument", "message": "project_id: value length must be between 1 and 200"})
+                return
+            with state.lock:
+                roles = list(state.project_roles.get(project_id, {}).values())
+            for flt in payload.get("filters") or []:
+                if not isinstance(flt, dict) or len(flt) != 1:
+                    self._json(400, {"code": "invalid_argument", "message": "filters: exactly one filter per entry"})
+                    return
+                if "roleKeyFilter" in flt:
+                    needle = str((flt["roleKeyFilter"] or {}).get("key") or "")
+                    method = (flt["roleKeyFilter"] or {}).get("method") or "TEXT_FILTER_METHOD_EQUALS"
+                    roles = [r for r in roles if _text_matches(r["key"], needle, method)]
+                elif "displayNameFilter" in flt:
+                    needle = str((flt["displayNameFilter"] or {}).get("displayName") or "")
+                    method = (flt["displayNameFilter"] or {}).get("method") or "TEXT_FILTER_METHOD_EQUALS"
+                    roles = [r for r in roles if _text_matches(r["displayName"], needle, method)]
+                else:
+                    self._json(400, {"code": "invalid_argument", "message": "filters: unknown filter kind"})
+                    return
+            pagination = payload.get("pagination") or {}
+            limit = int(pagination.get("limit") or 100)
+            offset = int(pagination.get("offset") or 0)
+            page = roles[offset: offset + limit]
+            self._json(200, {"pagination": {"totalResult": len(roles), "appliedLimit": limit}, "projectRoles": page})
+        def _load(self, body: bytes) -> dict[str, Any] | None:
+            try:
+                payload = json.loads(body or b"{}")
+            except ValueError:
+                self._json(400, {"code": 3, "message": "invalid body"})
+                return None
+            if not isinstance(payload, dict):
+                self._json(400, {"code": 3, "message": "body must be a JSON object"})
+                return None
+            return payload
+
+        def _credential_failure(self, name: str) -> bool:
+            """Injected failure for key/PAT calls (``state.connect_failures``)."""
+            failure = state.connect_failures.get(name)
+            if failure is None:
+                return False
+            status, payload = failure
+            self._json(status, payload)
+            return True
+
+        def _create_organization(self, body: bytes) -> None:
+            payload = self._load(body)
+            if payload is None:
+                return
+            name = payload.get("name")
+            if not isinstance(name, str) or not name.strip():
+                self._json(400, {"code": 3, "message": "name is required"})
+                return
+            with state.lock:
+                if any(o["name"].lower() == name.lower() for o in state.orgs):
+                    # The proto documents a 409 for a taken name on update; create
+                    # collides the same way and must not be reported as success.
+                    self._json(409, {"code": 6, "message": "name already taken"})
+                    return
+                seq = state.next_seq
+                state.next_seq += 1
+                organization_id = f"10000000000{seq:07d}"
+                created = _fmt(_user_epoch(seq))
+                state.orgs.append(
+                    {
+                        "id": organization_id,
+                        "name": name,
+                        "state": "ORGANIZATION_STATE_ACTIVE",
+                        "primaryDomain": f"{name.lower()}.zitadel.local",
+                    }
+                )
+            # AddOrganization: success_code 201, body {details, organizationId, createdAdmins}.
+            self._json(
+                201,
+                {
+                    "details": {"sequence": seq, "creationDate": created, "resourceOwner": organization_id},
+                    "organizationId": organization_id,
+                    "createdAdmins": [],
+                },
+            )
+
+        def _update_organization(self, organization_id: str, body: bytes) -> None:
+            if self._credential_failure("UpdateOrganization"):
+                return
+            payload = self._load(body)
+            if payload is None:
+                return
+            name = payload.get("name")
+            if not isinstance(name, str) or not name.strip():
+                self._json(400, {"code": 3, "message": "name is required"})
+                return
+            with state.lock:
+                org = next((o for o in state.orgs if o["id"] == organization_id), None)
+                if org is None:
+                    self._json(404, {"code": 5, "message": "organization not found"})
+                    return
+                if any(o["id"] != organization_id and o["name"].lower() == name.lower() for o in state.orgs):
+                    self._json(409, {"code": 6, "message": "name already taken"})
+                    return
+                org["name"] = name
+                # Proto docs: the name generates the default domain.
+                org["primaryDomain"] = f"{name.lower()}.zitadel.local"
+            self._json(200, {"changeDate": _fmt(_user_epoch(30))})
+
+        def _search_keys(self, body: bytes) -> None:
+            payload = self._load(body)
+            if payload is None:
+                return
+            with state.lock:
+                rows = list(state.keys.values())
+            filtered = self._apply_user_filter(payload, rows)
+            limit = int(((payload.get("pagination") or {}).get("limit")) or 100)
+            self._json(
+                200,
+                {"pagination": {"totalResult": len(filtered), "appliedLimit": limit}, "result": filtered[:limit]},
+            )
+
+        def _search_pats(self, body: bytes) -> None:
+            payload = self._load(body)
+            if payload is None:
+                return
+            with state.lock:
+                rows = list(state.pats.values())
+            filtered = self._apply_user_filter(payload, rows)
+            limit = int(((payload.get("pagination") or {}).get("limit")) or 100)
+            self._json(
+                200,
+                {"pagination": {"totalResult": len(filtered), "appliedLimit": limit}, "result": filtered[:limit]},
+            )
+
+        @staticmethod
+        def _apply_user_filter(payload: dict[str, Any], rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            """``KeysSearchFilter.user_id_filter`` → ``{userIdFilter: {id}}``.
+
+            A filter of the wrong shape is *ignored* on purpose: that is what a
+            permissive gateway does, and the server's own listing must therefore
+            not rely on the response being scoped.
+            """
+            for flt in payload.get("filters") or []:
+                wanted = (flt.get("userIdFilter") or {}).get("id")
+                if wanted:
+                    rows = [row for row in rows if row["userId"] == wanted]
+            return rows
+
+        def _add_key(self, user_id: str, body: bytes) -> None:
+            if self._credential_failure("AddKey"):
+                return
+            payload = self._load(body)
+            if payload is None:
+                return
+            expiration = payload.get("expirationDate")
+            if not expiration:
+                # validate.rules: timestamp.required on AddKeyRequest.expiration_date.
+                self._json(400, {"code": 3, "message": "expirationDate is required"})
+                return
+            with state.lock:
+                user = state.users.get(user_id)
+                if user is None:
+                    self._json(404, {"code": 5, "message": "User could not be found"})
+                    return
+                if not user.get("machine"):
+                    self._json(400, {"code": 9, "message": "user is not a machine user"})
+                    return
+                seq = state.next_seq
+                state.next_seq += 1
+                key_id = f"70000000000{seq:07d}"
+                document = json.dumps(
+                    {
+                        "type": "serviceaccount",
+                        "keyId": key_id,
+                        "key": "-----BEGIN RSA PRIVATE KEY-----\nfake-key-material\n-----END RSA PRIVATE KEY-----\n",
+                        "userId": user_id,
+                    }
+                )
+                state.issued_key_documents.append(document)
+                state.keys[key_id] = {
+                    "id": key_id,
+                    "userId": user_id,
+                    "organizationId": (user.get("details") or {}).get("resourceOwner") or "100000000000000001",
+                    "creationDate": _fmt(_user_epoch(22)),
+                    "changeDate": _fmt(_user_epoch(22)),
+                    "expirationDate": expiration,
+                }
+                session_key_id = key_id
+            # AddKeyResponse.key_content is ``bytes``: protojson carries base64.
+            self._json(
+                200,
+                {
+                    "creationDate": _fmt(_user_epoch(22)),
+                    "keyId": session_key_id,
+                    "keyContent": base64.b64encode(document.encode()).decode(),
+                },
+            )
+
+        def _add_pat(self, user_id: str, body: bytes) -> None:
+            if self._credential_failure("AddPersonalAccessToken"):
+                return
+            payload = self._load(body)
+            if payload is None:
+                return
+            expiration = payload.get("expirationDate")
+            if not expiration:
+                # validate.rules: timestamp.required on
+                # AddPersonalAccessTokenRequest.expiration_date.
+                self._json(400, {"code": 3, "message": "expirationDate is required"})
+                return
+            with state.lock:
+                user = state.users.get(user_id)
+                if user is None:
+                    self._json(404, {"code": 5, "message": "User could not be found"})
+                    return
+                if not user.get("machine"):
+                    self._json(400, {"code": 9, "message": "user is not a machine user"})
+                    return
+                seq = state.next_seq
+                state.next_seq += 1
+                token_id = f"80000000000{seq:07d}"
+                # A PAT is a JWT-shaped bearer credential; keep the exact value
+                # so a test can assert it never appears outside the sink.
+                token = "eyJ" + base64.urlsafe_b64encode(str(time.time_ns()).encode()).decode().rstrip("=") + ".fake-pat"
+                state.issued_pats.append(token)
+                state.pats[token_id] = {
+                    "id": token_id,
+                    "userId": user_id,
+                    "organizationId": (user.get("details") or {}).get("resourceOwner") or "100000000000000001",
+                    "creationDate": _fmt(_user_epoch(22)),
+                    "changeDate": _fmt(_user_epoch(22)),
+                    "expirationDate": expiration,
+                }
+            self._json(
+                200,
+                {
+                    "creationDate": _fmt(_user_epoch(22)),
+                    "tokenId": token_id,
+                    "token": token,
+                },
+            )
+
         def _create_application(self, payload: dict[str, Any]) -> None:
             failure = state.connect_failures.get("CreateApplication")
             if failure is not None:
@@ -641,8 +1144,12 @@ def _make_handler(state: _State, service_user_id: str, public_keys: dict[str, st
             project_id = payload.get("projectId")
             name = payload.get("name")
             api = payload.get("apiConfiguration")
-            if not project_id or not name or not isinstance(api, dict):
-                self._json(400, {"code": "invalid_argument", "message": "projectId, name and apiConfiguration are required"})
+            oidc = payload.get("oidcConfiguration")
+            if not project_id or not name or (api is None) == (oidc is None):
+                self._json(400, {"code": "invalid_argument", "message": "projectId, name and exactly one of apiConfiguration/oidcConfiguration are required"})
+                return
+            if api is None:
+                self._create_oidc_application(project_id, name, oidc)
                 return
             with state.lock:
                 if not any(p["projectId"] == project_id for p in state.projects):
@@ -671,6 +1178,105 @@ def _make_handler(state: _State, service_user_id: str, public_keys: dict[str, st
             }
             if client_secret:
                 response["apiConfiguration"]["clientSecret"] = client_secret
+            self._json(200, response)
+
+        def _create_oidc_application(self, project_id: str, name: str, oidc: Any) -> None:
+            """``CreateOIDCApplicationRequest`` (v4.20.5) contract checks.
+
+            The fake accepts only the fields this server sends, refuses the
+            deprecated v1 ``OIDCConfig`` names (``redirectUris``,
+            ``applicationType: "OIDC_APP_TYPE_WEB"`` is shared, ``responseTypes:
+            ["OIDC_RESPONSE_TYPE_CODE"]`` is shared, but ``authMethodType`` typed
+            values differ and ``devMode`` does not exist in v2), and echoes the
+            secret only for the two client_secret auth methods, exactly like a
+            real instance.
+            """
+            if not isinstance(oidc, dict):
+                self._json(400, {"code": "invalid_argument", "message": "oidcConfiguration must be an object"})
+                return
+            allowed = {
+                "redirectUris",
+                "postLogoutRedirectUris",
+                "responseTypes",
+                "grantTypes",
+                "applicationType",
+                "authMethodType",
+                "version",
+                "developmentMode",
+                "accessTokenType",
+                "accessTokenRoleAssertion",
+                "idTokenRoleAssertion",
+                "idTokenUserinfoAssertion",
+                "additionalOrigins",
+                "backChannelLogoutUri",
+                "skipNativeAppSuccessPage",
+            }
+            unknown = set(oidc) - allowed
+            if unknown:
+                self._json(400, {"code": "invalid_argument", "message": f"unknown field(s): {sorted(unknown)}"})
+                return
+            redirects = oidc.get("redirectUris") or []
+            if not isinstance(redirects, list) or not all(isinstance(u, str) for u in redirects):
+                self._json(400, {"code": "invalid_argument", "message": "redirectUris must be a list of strings"})
+                return
+            response_types = oidc.get("responseTypes") or []
+            if "OIDC_RESPONSE_TYPE_UNSPECIFIED" in response_types:
+                self._json(400, {"code": "invalid_argument", "message": "response_types: UNSPECIFIED is not allowed"})
+                return
+            if oidc.get("version", "OIDC_VERSION_1_0") != "OIDC_VERSION_1_0":
+                self._json(400, {"code": "invalid_argument", "message": "version: only OIDC_VERSION_1_0 exists"})
+                return
+            for key in ("developmentMode", "accessTokenRoleAssertion", "idTokenRoleAssertion", "idTokenUserinfoAssertion", "skipNativeAppSuccessPage"):
+                if key in oidc and not isinstance(oidc[key], bool):
+                    self._json(400, {"code": "invalid_argument", "message": f"{key}: expected boolean"})
+                    return
+            method = oidc.get("authMethodType") or "OIDC_AUTH_METHOD_TYPE_BASIC"
+            app_type = oidc.get("applicationType") or "OIDC_APP_TYPE_WEB"
+            if method not in {"OIDC_AUTH_METHOD_TYPE_BASIC", "OIDC_AUTH_METHOD_TYPE_POST", "OIDC_AUTH_METHOD_TYPE_NONE", "OIDC_AUTH_METHOD_TYPE_PRIVATE_KEY_JWT"}:
+                self._json(400, {"code": "invalid_argument", "message": "auth_method_type: unknown enum value"})
+                return
+            if app_type not in {"OIDC_APP_TYPE_WEB", "OIDC_APP_TYPE_USER_AGENT", "OIDC_APP_TYPE_NATIVE"}:
+                self._json(400, {"code": "invalid_argument", "message": "application_type: unknown enum value"})
+                return
+            with state.lock:
+                if not any(p["projectId"] == project_id for p in state.projects):
+                    self._json(404, {"code": "not_found", "message": "project not found"})
+                    return
+                seq = state.next_seq
+                state.next_seq += 1
+                application_id = f"50000000000{seq:07d}"
+                client_id = f"{application_id}@ZITADEL"
+                # Only the client_secret methods have a secret that is issued.
+                client_secret = ""
+                if method in {"OIDC_AUTH_METHOD_TYPE_BASIC", "OIDC_AUTH_METHOD_TYPE_POST"}:
+                    client_secret = "oidc-secret-" + base64.urlsafe_b64encode(str(time.time_ns()).encode()).decode().rstrip("=")
+                    state.secrets.append(client_secret)
+                state.applications[application_id] = {
+                    "applicationId": application_id,
+                    "projectId": project_id,
+                    "name": name,
+                    "state": "APPLICATION_STATE_ACTIVE",
+                    "oidcConfiguration": {
+                        "clientId": client_id,
+                        "redirectUris": redirects,
+                        "responseTypes": response_types,
+                        "grantTypes": oidc.get("grantTypes") or [],
+                        "applicationType": app_type,
+                        "authMethodType": method,
+                        "version": "OIDC_VERSION_1_0",
+                    },
+                }
+            response: dict[str, Any] = {
+                "applicationId": application_id,
+                "creationDate": _fmt(_user_epoch(seq)),
+                "oidcConfiguration": {
+                    "clientId": client_id,
+                    "nonCompliant": False,
+                    "complianceProblems": [],
+                },
+            }
+            if client_secret:
+                response["oidcConfiguration"]["clientSecret"] = client_secret
             self._json(200, response)
 
         def _generate_application_secret(self, payload: dict[str, Any]) -> None:

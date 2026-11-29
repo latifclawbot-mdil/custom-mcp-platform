@@ -33,6 +33,12 @@ import urllib.parse
 from dataclasses import dataclass, field
 from typing import Mapping
 
+from .secret_delivery import (
+    ENV_SECRET_DEFAULT_DESTINATION,
+    ENV_SECRET_DESTINATIONS,
+    SecretDeliveryError,
+    SecretDeliverySeam,
+)
 from .secret_sink import ENV_SECRET_SINK_DIR, SecretSink, SecretSinkError
 
 __all__ = [
@@ -169,8 +175,21 @@ class ZitadelSettings:
     #: ``None`` in tests that only need the URL/audience.
     key: KeyMaterial | None = field(default=None, repr=False)
     #: Where provider-created secrets are delivered instead of being returned.
-    #: ``None`` means the secret-returning tools are not advertised at all.
+    #: ``None`` and no destinations means the secret-returning tools are not
+    #: advertised at all.
     secret_sink: SecretSink | None = field(default=None, repr=False)
+    #: Operator-declared delivery destinations, chosen by name
+    #: (``ZITADEL_MCP_SECRET_DESTINATIONS``).
+    secret_destinations: SecretDeliverySeam | None = field(default=None, repr=False)
+    #: The destination a call that omits ``destination`` uses, when configured.
+    #: ``None`` means "the only destination, or the legacy sink" (see
+    #: :func:`zitadel_ops.delivery.resolve_target`).
+    secret_default_destination: str | None = None
+
+    @property
+    def delivers_secrets(self) -> bool:
+        """True when some mechanism can hold a provider-created secret."""
+        return self.secret_sink is not None or self.secret_destinations is not None
 
     def __repr__(self) -> str:  # pragma: no cover - trivial
         if self.client_credentials is not None:
@@ -592,6 +611,38 @@ def load_settings(env: Mapping[str, str] | None = None) -> ZitadelSettings:
         except SecretSinkError as exc:
             raise SettingsError(f"{ENV_SECRET_SINK_DIR}: {exc}") from exc
 
+    # Named delivery destinations: an operator-declared table of
+    # ``name=/absolute/file`` entries. Validated here (parse, every parent
+    # directory, and any target file already present), so a bad destination
+    # stops the server instead of failing the first secret-issuing call after
+    # the provider already issued the value.
+    destinations_raw = (source.get(ENV_SECRET_DESTINATIONS) or "").strip()
+    secret_destinations: SecretDeliverySeam | None = None
+    if destinations_raw:
+        try:
+            secret_destinations = SecretDeliverySeam.load(destinations_raw)
+        except SecretDeliveryError as exc:
+            raise SettingsError(f"{ENV_SECRET_DESTINATIONS}: {exc}") from exc
+
+    default_destination = (
+        source.get(ENV_SECRET_DEFAULT_DESTINATION) or ""
+    ).strip() or None
+    if default_destination is not None:
+        configured_names = (
+            secret_destinations.destinations if secret_destinations is not None else {}
+        )
+        if default_destination not in configured_names:
+            configured = (
+                ", ".join(secret_destinations.names())
+                if secret_destinations is not None
+                else "none"
+            )
+            raise SettingsError(
+                f"{ENV_SECRET_DEFAULT_DESTINATION}={default_destination!r} is not one of "
+                f"the configured destinations ({configured}); set "
+                f"{ENV_SECRET_DESTINATIONS} to include it, or remove the default"
+            )
+
     if (source.get(ENV_PROJECT_ID) or "").strip():
         raise SettingsError(
             f"{ENV_PROJECT_ID} is no longer supported: a project id is not a JWT assertion "
@@ -638,4 +689,6 @@ def load_settings(env: Mapping[str, str] | None = None) -> ZitadelSettings:
         user_agent=user_agent,
         key=key,
         secret_sink=secret_sink,
+        secret_destinations=secret_destinations,
+        secret_default_destination=default_destination,
     )
