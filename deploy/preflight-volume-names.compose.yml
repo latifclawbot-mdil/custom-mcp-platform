@@ -1,0 +1,82 @@
+# Deploy preflight [volume names]
+#
+# run with Docker Compose against the same --env-file, on the same host:
+#
+#   docker compose -f deploy/preflight-volume-names.compose.yml \
+#     --project-directory deploy \
+#     --env-file <the consolidated app's env file> run --rm --no-deps preflight
+#
+# and expect the lines
+#
+#   preflight: both volume names resolve to existing volumes
+#   preflight: secrets volume is 10001:10001 0700
+#
+# `--project-directory deploy` is the `deploy` directory, so the build context
+# below resolves exactly as it does in deploy/docker-compose.consolidation.yml.
+# `run` needs no `up` and no project network, so no project is created for this
+# file and nothing is left behind to remove.
+#
+# WHAT IT DOES, AND DOES NOT DO
+# ----------------------------
+# It builds no service of its own from this file: it draws ONE throwaway helper
+# from the deployment's own zitadel image (already built by this point), mounts
+# the two volume roots, prints their owner and mode, and checks the secrets root
+# is the 10001:10001 0700 the server requires. The mounts are what makes Docker
+# prove the names: `external: true` means it never creates them, and a wrong name
+# fails with `no such volume <name>` before the container starts. An unset or
+# empty name fails earlier, at load (the `${VAR:?...}` forms below).
+#
+# The helper carries no token, no credential, no environment from the
+# application, does not join `coolify`, and exits immediately. It is removed by
+# `--rm`. This is the bounded preflight: it creates no volume, starts no server
+# and changes no data.
+#
+# deploy/check_volumes.sh remains the fuller gate: it renders the deployment file
+# with Compose and additionally requires the audit volume to hold a non-empty
+# audit.jsonl. Run one of them before the first deploy; run both if starting
+# from an unfamiliar host.
+
+name: mcp-consolidation-preflight
+
+services:
+  preflight:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.zitadel-ops
+    image: custom-mcp/zitadel-ops:consolidated
+    # Root reads the two volume roots' metadata and nothing else: the
+    # preflight runs no server code.
+    user: "0:0"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        for mount in /preflight/secrets /preflight/audit; do
+          test -d "$$mount" || {
+            echo "preflight: $$mount is not a directory; the volume mount is wrong" >&2
+            exit 1
+          }
+        done
+        echo "preflight: both volume names resolve to existing volumes"
+        stat -c "preflight: %n owner=%u:%g mode=%a" /preflight/secrets /preflight/audit
+        test "$$(stat -c %u:%g /preflight/secrets)" = "10001:10001" \
+          && test "$$(stat -c %a /preflight/secrets)" = "700" \
+          || {
+            echo "preflight: the secrets volume is not 10001:10001 0700; the server refuses to start" >&2
+            exit 1
+          }
+        echo "preflight: secrets volume is 10001:10001 0700"
+    volumes:
+      - zitadel-secrets:/preflight/secrets:ro
+      - zitadel-audit:/preflight/audit:ro
+
+volumes:
+  zitadel-secrets:
+    external: true
+    name: "${ZITADEL_SECRETS_VOLUME:?set ZITADEL_SECRETS_VOLUME to the existing secrets volume name}"
+  zitadel-audit:
+    external: true
+    name: "${ZITADEL_AUDIT_VOLUME:?set ZITADEL_AUDIT_VOLUME to the existing audit volume name}"

@@ -1,0 +1,306 @@
+# One Coolify application, three separate MCP containers, THREE new aliases.
+#
+# WHAT THIS FILE IS
+# -----------------
+# The candidate that replaces two Coolify applications
+#   custom-mcp-unified-google  -> deploy/docker-compose.unified.yml
+#   custom-mcp-zitadel-ops     -> deploy/docker-compose.zitadel.yml
+# with one deploy of the same repository and branch. The three containers
+# (gsc-unified-mcp, play-unified-mcp, zitadel-ops-mcp) stay separate processes
+# with separate identities, tokens, credentials, root filesystems and state.
+# No tool, allowlist, token or credential changes value in the move; the
+# cutover and rollback steps are in docs/consolidation-google-zitadel.md.
+#
+# NOTHING DEPLOYMENT-SPECIFIC IS IN THIS FILE
+# -------------------------------------------
+# Every credential, allowlist, issuer and host path is a Coolify application
+# variable interpolated here; deploy/consolidation.env.example holds
+# placeholders only. In Coolify those keys must be runtime-only, not buildtime:
+# the images build from source and a build never needs a host credential path.
+#
+# ALIAS CUTOVER: NEW NAMES ONLY, NO OLD NAME IS EVER DOUBLE-SERVED
+# ----------------------------------------------------------------
+# This file publishes no alias that a gateway registration resolves today.
+# Each container gets ONE unique temporary alias, needed for Play as much as for
+# the other two (the previous candidate left Play on its shared name):
+#
+#   gsc-unified-mcp      gsc-unified-cutover
+#   play-unified-mcp     play-unified-cutover
+#   zitadel-ops-mcp      zitadel-ops-cutover
+#
+# `MCP_HTTP_ALLOWED_HOSTS` is exactly that alias plus 127.0.0.1 for the
+# in-container healthcheck: no old alias and no wildcard is advertised, because
+# a Host header that the allowlist does not name is refused with 421.
+#
+# Why: Docker DNS on a user-defined bridge keeps every alias of every
+# container, so while the old applications still run, an old alias published
+# here as well would resolve round-robin between two applications and a
+# cutover step would be undecidable. With new names, the old stack keeps serving
+# every registration without interruption, the gateway registrations are
+# re-pointed in place (same ids) once the new containers are verified, traffic
+# is proven on the new names through the gateway, and only then are the old
+# containers stopped. No step depends on deleting a running application first.
+#
+# The three names are unique among containers on the `coolify` network at
+# deploy time (checked by tests/test_consolidation_compose.py, which also pins
+# that none of them is an old alias). They are stable: the gateway keeps using
+# them, so the container name and IP can change without a registration edit.
+# To retire one, re-point the registration again before removing the line.
+#
+# COOLIFY VOLUME REWRITING — WHY THE VOLUMES ARE DECLARED `external`
+# -----------------------------------------------------------------
+# Coolify parses this file, writes its own copy, and runs
+# `docker compose --project-name <application-uuid> ... up`.
+#   * A named volume that is not `external` is renamed to `<uuid>_<source>`
+#     whatever `name:` the file gives it, and recorded as storage that Coolify
+#     may later remove. The live ZITADEL application proves the rename: the
+#     volume it declares is running under the UUID-prefixed name.
+#   * A consolidated deploy runs under a different application UUID, so both
+#     mechanisms would create empty volumes beside the live audit log and the
+#     live secret sink.
+# Declaring each volume `external: true` makes Coolify use it as written and
+# create no storage row, so the container attaches to the existing volume and
+# Coolify never removes it. One caveat in Coolify's parser: when the resource
+# already has a storage row under the name Coolify would generate
+# (`<uuid>_<source>`), the parser keeps that name instead of the external one and
+# records a warning. The deployment target is converted from the Google
+# application, which has no persistent storage rows, so it takes the external
+# names directly; converting the ZITADEL application instead would hit the
+# caveat, because its two rows exist. Step 6 of the cutover doc verifies the
+# attached volumes after the deploy.
+#
+# THE VOLUME NAMES FAIL CLOSED IN THREE PLACES
+# --------------------------------------------
+# The names are Coolify variables, not literals: a volume name identifies data
+# that outlives the application and does not belong in a repository file.
+# Coolify validates the *raw* text of a compose file before interpolation
+# (validateDockerComposeForInjection() -> validateComposeExternalVolume()), and
+# that check accepts only Docker volume-name characters or a `$VAR` /
+# `${VAR}` / `${VAR:-default}` form. `${VAR:?message}` would stop the deploy at
+# load, so it can never be used in the volume `name:`.
+#   1. Each ZITADEL volume entry carries an `x-volume-guard.name` in the
+#      `${VAR:?message}` form. An entry whose source is a top-level external
+#      volume is put back into Coolify's generated compose exactly as written, and
+#      a `x-` key inside a long-syntax volume entry is an extension field that
+#      Compose interpolates, so the guard survives Coolify and fails
+#      `docker compose` with `required variable ... is missing a value` when a
+#      name is unset or empty. A TOP-LEVEL `x-` section would not do: Coolify
+#      builds its generated compose from services, volumes, networks, configs and
+#      secrets only, so a top-level extension key is silently dropped and never
+#      reaches Compose (verified against the v4.7.10 parser; see
+#      docs/coolify-external-volume-verification.md).
+#   2. deploy/check_volumes.sh renders this file with Compose against the
+#      application's env file and compares the rendered names, then requires
+#      both volumes to exist, to differ, and the audit volume to hold a
+#      non-empty audit.jsonl. deploy/preflight-volume-names.compose.yml is the
+#      bounded alternative: it mounts both volumes read-only in a throwaway
+#      container, so a wrong name fails with `no such volume`.
+# The compose check can only prove the variable is non-empty; it cannot prove
+# the name is the right volume. Step 6 of the cutover compares the mounts of the
+# running container against the live volume names.
+#
+# NETWORK AND RUNTIME
+# -------------------
+# No `ports:`, no `hostname:`, no `container_name:`: nothing is published, and
+# Coolify names containers as it likes. Every container joins the shared
+# external `coolify` network, binds 0.0.0.0:8080 and is reached by alias only.
+#
+# BUILD
+# -----
+#   docker compose -f deploy/docker-compose.consolidation.yml \
+#     --env-file deploy/consolidation.env.example config
+
+name: custom-mcp-consolidated
+
+services:
+  gsc-unified-mcp:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.gsc-unified
+    image: custom-mcp/gsc-unified:consolidated
+    restart: unless-stopped
+    expose: ["8080"]
+    environment:
+      MCP_HTTP_HOST: "0.0.0.0"
+      MCP_HTTP_PORT: "8080"
+      MCP_HTTP_PATH: "/mcp"
+      # Must equal the alias list below plus loopback for the healthcheck.
+      MCP_HTTP_ALLOWED_HOSTS: "gsc-unified-cutover,127.0.0.1"
+      MCP_HTTP_AUTH_TOKEN_FILE: "/run/secrets/gsc_unified_mcp_token"
+      GSC_ALLOWED_SITES: "${GSC_ALLOWED_SITES:?set exact readable Search Console properties}"
+      GSC_WRITE_ALLOWED_SITES: "${GSC_WRITE_ALLOWED_SITES:?set exact writable Search Console properties}"
+      # Read half: Application Default Credentials from this file.
+      GOOGLE_APPLICATION_CREDENTIALS: "/run/secrets/gsc_read_service_account.json"
+      # The host source is supplied by Coolify and mounted at this fixed path.
+      GSC_WRITE_SERVICE_ACCOUNT_FILE: "/run/secrets/gsc_write_service_account.json"
+    secrets:
+      - gsc_unified_mcp_token
+      - gsc_read_service_account.json
+      - gsc_write_service_account.json
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=8m"]
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    user: "10001:10001"
+    networks:
+      coolify:
+        aliases: ["gsc-unified-cutover"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket,sys; s=socket.socket(); s.settimeout(3); sys.exit(0 if s.connect_ex(('127.0.0.1',8080))==0 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+
+  play-unified-mcp:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.play-unified
+    image: custom-mcp/play-unified:consolidated
+    restart: unless-stopped
+    expose: ["8080"]
+    environment:
+      MCP_HTTP_HOST: "0.0.0.0"
+      MCP_HTTP_PORT: "8080"
+      MCP_HTTP_PATH: "/mcp"
+      MCP_HTTP_ALLOWED_HOSTS: "play-unified-cutover,127.0.0.1"
+      MCP_HTTP_AUTH_TOKEN_FILE: "/run/secrets/play_unified_mcp_token"
+      PLAY_UNIFIED_READ_PACKAGES: "${PLAY_UNIFIED_READ_PACKAGES:?set exact readable packages}"
+      # Required but allowed to be empty: an empty write list means every Play
+      # write is refused at the server. Keep the live value; do not widen it.
+      PLAY_UNIFIED_WRITE_PACKAGES: "${PLAY_UNIFIED_WRITE_PACKAGES?set exact writable packages; may be empty}"
+      PLAY_UNIFIED_CREDENTIALS_FILE: "/run/secrets/play_service_account.json"
+      # Financial exclusions are enforced in servers/play-unified policy
+      # (FINANCIAL_METHODS is neither readable nor writable), not by these flags.
+      # Literal, not interpolated: publishing and artifact upload are separate,
+      # unauthorised capabilities, and a stray variable must not enable them
+      # during a move that is meant to change nothing else.
+      PLAY_UNIFIED_ENABLE_RELEASE_GATE: "false"
+      PLAY_UNIFIED_ENABLE_ARTIFACT_UPLOAD: "false"
+    secrets:
+      - play_unified_mcp_token
+      - play_service_account.json
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=8m"]
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    user: "10001:10001"
+    networks:
+      coolify:
+        aliases: ["play-unified-cutover"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket,sys; s=socket.socket(); s.settimeout(3); sys.exit(0 if s.connect_ex(('127.0.0.1',8080))==0 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+
+  zitadel-ops-mcp:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.zitadel-ops
+    image: custom-mcp/zitadel-ops:consolidated
+    restart: unless-stopped
+    expose: ["8080"]
+    environment:
+      MCP_HTTP_HOST: "0.0.0.0"
+      MCP_HTTP_PORT: "8080"
+      MCP_HTTP_PATH: "/mcp"
+      MCP_HTTP_ALLOWED_HOSTS: "zitadel-ops-cutover,127.0.0.1"
+      MCP_HTTP_AUTH_TOKEN_FILE: "/run/secrets/zitadel_mcp_token"
+      ZITADEL_BASE_URL: "${ZITADEL_BASE_URL:?set the ZITADEL issuer}"
+      ZITADEL_SERVICE_USER_ID: "${ZITADEL_SERVICE_USER_ID:-}"
+      ZITADEL_AUTH_METHOD: "client_credentials"
+      ZITADEL_CLIENT_CREDENTIALS_FILE: "/run/secrets/zitadel_client_credentials.json"
+      # Agent-directed writes: the operator authorised apply + agent, with no
+      # signature and no approver in the loop. Literal, not interpolated, so a
+      # stray variable cannot quietly flip the write posture during the move.
+      ZITADEL_MCP_MODE: "apply"
+      ZITADEL_MCP_APPROVAL: "agent"
+      # Durable secret sink and audit log. Both paths must be absolute, real
+      # directories, mode 0700, owned by uid 10001 — checked at startup and on
+      # every delivery, so a wrongly-owned volume fails closed at boot.
+      ZITADEL_MCP_SECRET_SINK_DIR: "/var/lib/zitadel-ops/secrets"
+      ZITADEL_MCP_AUDIT_LOG: "/var/log/zitadel-ops/audit.jsonl"
+    secrets:
+      - zitadel_mcp_token
+      - zitadel_client_credentials.json
+    volumes:
+      # The two live volumes, addressed by the names in the Coolify variables.
+      # `external` is what stops Coolify prefixing them again and what stops
+      # Coolify deleting data it does not own. `x-volume-guard` is the in-file
+      # fail-closed check: it survives Coolify's parser because the entry is
+      # external and is copied as written. See the header.
+      - type: volume
+        source: zitadel-secrets
+        target: /var/lib/zitadel-ops/secrets
+        x-volume-guard:
+          name: "${ZITADEL_SECRETS_VOLUME:?ZITADEL_SECRETS_VOLUME must name the existing secrets volume; without it the deploy would create an empty volume}"
+      - type: volume
+        source: zitadel-audit
+        target: /var/log/zitadel-ops
+        x-volume-guard:
+          name: "${ZITADEL_AUDIT_VOLUME:?ZITADEL_AUDIT_VOLUME must name the existing audit volume; without it the deploy would create an empty volume}"
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=8m"]
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    user: "10001:10001"
+    networks:
+      coolify:
+        aliases: ["zitadel-ops-cutover"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket,sys; s=socket.socket(); s.settimeout(3); sys.exit(0 if s.connect_ex(('127.0.0.1',8080))==0 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+
+networks:
+  # The network the gateway already uses. External so the consolidated
+  # application joins it instead of creating a look-alike of the same name.
+  coolify:
+    external: true
+    name: coolify
+
+volumes:
+  # External = used as written: no `<uuid>_` prefix, no storage row, and Coolify
+  # never removes it. The names identify the live data and come from the
+  # application variables; the x-volume-guard on each mount above makes an
+  # unset or empty one fatal, and deploy/check_volumes.sh additionally requires
+  # the volume to exist.
+  zitadel-secrets:
+    external: true
+    name: "${ZITADEL_SECRETS_VOLUME}"
+  zitadel-audit:
+    external: true
+    name: "${ZITADEL_AUDIT_VOLUME}"
+
+# File-provided secrets. A `file:` secret is delivered as a bind mount, so its
+# uid/gid/mode keys would be ignored and are deliberately absent; each host file
+# must already be readable by uid/gid 10001 (chown 10001:10001, chmod 0400).
+# Every path is a Coolify variable: no credential and no host path in git.
+secrets:
+  gsc_unified_mcp_token:
+    file: "${GSC_UNIFIED_MCP_TOKEN_FILE:?set private endpoint bearer file}"
+  play_unified_mcp_token:
+    file: "${PLAY_UNIFIED_MCP_TOKEN_FILE:?set private endpoint bearer file}"
+  zitadel_mcp_token:
+    file: "${ZITADEL_MCP_TOKEN_FILE:?set private ZITADEL endpoint bearer file}"
+  gsc_read_service_account.json:
+    file: "${GSC_READ_SERVICE_ACCOUNT_FILE:?set the Search Console read credential JSON file}"
+  gsc_write_service_account.json:
+    file: "${GSC_WRITE_SERVICE_ACCOUNT_FILE:-${GSC_READ_SERVICE_ACCOUNT_FILE:?set the Search Console read credential JSON file}}"
+  play_service_account.json:
+    file: "${PLAY_SERVICE_ACCOUNT_FILE:?set the Play credential JSON file}"
+  zitadel_client_credentials.json:
+    file: "${ZITADEL_CLIENT_CREDENTIALS_HOST_FILE:?set the ZITADEL client credentials file}"
