@@ -1,9 +1,11 @@
-# zitadel-ops — approval-gated MCP server for a self-hosted ZITADEL
+# zitadel-ops — read/write MCP server for a self-hosted ZITADEL, with an explicit write policy
 
 One MCP server that reads and writes a single self-hosted ZITADEL instance
 (target deployment: ZITADEL 4.20.5 behind `https://<instance>`), authenticated as
-a ZITADEL **service account** (private-key JWT, or client credentials), and
-gated so that **every write needs an approval this server cannot produce**.
+a ZITADEL **service account** (private-key JWT, or client credentials). Write
+policy is explicit: `signed` (default with `apply`) gates every write behind a
+token this server cannot produce, or `agent` (opt-in) lets the calling agent
+decide and executes a write on the first call.
 
 Status: **new, unreleased, never deployed by this repository.** The API shapes come
 from the **v4.20.5** protobufs, the route liveness from unauthenticated status
@@ -33,24 +35,29 @@ Reads (advertised in both modes):
 | `zitadel_get_default_organization` | read | `GET /v2/settings` (needs `policy.read`) |
 | `zitadel_list_projects` | read | `POST /zitadel.project.v2.ProjectService/ListProjects` (Connect) |
 
-Writes (advertised only when `ZITADEL_MCP_MODE=apply`, all approval-gated):
+Writes (advertised only when `ZITADEL_MCP_MODE=apply`). Each is gated by the
+configured policy — a signed approval, or the calling agent's own decision in
+`agent` mode:
 
-| Tool | Reversible? | Calls |
-| --- | --- | --- |
-| `zitadel_create_human_user` | yes (deactivate/delete) | `POST /v2/users/new`, then `GET /v2/users/{id}` read-back |
-| `zitadel_update_human_profile` | yes | `PATCH /v2/users/{id}` (names only), read-back |
-| `zitadel_deactivate_user` | yes | `GET`, `POST /v2/users/{id}/deactivate`, `GET` |
-| `zitadel_reactivate_user` | yes | `GET`, `POST /v2/users/{id}/reactivate`, `GET` |
-| `zitadel_delete_user` | **no** | `GET`, `DELETE /v2/users/{id}`, `GET` (verified: 404 or `USER_STATE_DELETED`) |
-| `zitadel_create_machine_user` | yes | `POST /v2/users/new` (`machine`), read-back |
-| `zitadel_add_machine_secret` | yes (rotate/remove) | `GET`, `POST /v2/users/{id}/secret` — secret shown **once** |
-| `zitadel_create_api_application` | yes | `ApplicationService/CreateApplication` (Connect) — client secret shown once with `BASIC` |
-| `zitadel_generate_application_secret` | yes (rotates) | `ApplicationService/GenerateClientSecret` (Connect) |
-| `zitadel_create_authorization` | yes | `AuthorizationService/CreateAuthorization` (Connect) |
+| Tool | Reversible? | Calls | Advertised |
+| --- | --- | --- | --- |
+| `zitadel_create_human_user` | yes (deactivate/delete) | `POST /v2/users/new`, then `GET /v2/users/{id}` read-back | always in apply |
+| `zitadel_update_human_profile` | yes | `PATCH /v2/users/{id}` (names only), read-back | always in apply |
+| `zitadel_deactivate_user` | yes | `GET`, `POST /v2/users/{id}/deactivate`, `GET` | always in apply |
+| `zitadel_reactivate_user` | yes | `GET`, `POST /v2/users/{id}/reactivate`, `GET` | always in apply |
+| `zitadel_delete_user` | **no** | `GET`, `DELETE /v2/users/{id}`, `GET` (verified: 404 or `USER_STATE_DELETED`) | always in apply |
+| `zitadel_create_machine_user` | yes | `POST /v2/users/new` (`machine`), read-back | always in apply |
+| `zitadel_add_machine_secret` | yes (rotate/remove) | `GET`, `POST /v2/users/{id}/secret` — secret written **once** to the secret sink | only with `ZITADEL_MCP_SECRET_SINK_DIR` |
+| `zitadel_create_api_application` | yes | `ApplicationService/CreateApplication` (Connect) — client secret (with `BASIC`) written once to the sink | only with a sink |
+| `zitadel_generate_application_secret` | yes (rotates) | `ApplicationService/GenerateClientSecret` (Connect) | only with a sink |
+| `zitadel_create_authorization` | yes | `AuthorizationService/CreateAuthorization` (Connect) | always in apply |
 
 The M2M flow is `create_machine_user` → `add_machine_secret` → (optional)
-`create_api_application` → `create_authorization`. Each step is its own plan and
-its own approval.
+`create_api_application` → `create_authorization`. In `signed` mode each step is
+its own plan and its own approval; in `agent` mode each step executes when
+called. The three secret-returning tools need a sink — see
+[Secrets](#secrets) — because their response would otherwise be the only place
+the one-time credential could go.
 
 `zitadel_delete_user` is the only delete implemented, because it is the one the
 user permitted. Every other ZITADEL delete (organizations, domains, authorizations,
@@ -127,10 +134,11 @@ tool error.
 | `ZITADEL_CA_BUNDLE` | for private CAs | PEM bundle to verify the instance's TLS certificate |
 | `ZITADEL_HTTP_TIMEOUT`, `ZITADEL_MAX_PAGE_SIZE` | no | 20 s, 100 |
 | `ZITADEL_MCP_MODE` | no | `read` (default) or `apply` |
-| `ZITADEL_MCP_APPROVAL` | no | `signed` (default and only mode in apply), `none` (read only). `apply` + `none` refuses to start; `hmac` is refused. |
-| `ZITADEL_MCP_APPROVER_ISSUER` | in apply | the approver identity this server trusts |
-| `ZITADEL_MCP_APPROVER_PUBLIC_KEY_FILE` | in apply | Ed25519 or RSA **public** key of the approver |
-| `ZITADEL_MCP_APPROVAL_STORE_DIR` | in apply | directory for durable single-use nonce records; shared by replicas, persistent |
+| `ZITADEL_MCP_APPROVAL` | no | `signed` (default with `apply`), `agent` (explicit opt-in: writes execute on the first call), `none` (read only). `apply` + `none` refuses to start; `agent` + `read` refuses to start; `hmac` is refused. |
+| `ZITADEL_MCP_APPROVER_ISSUER` | with `signed` | the approver identity this server trusts |
+| `ZITADEL_MCP_APPROVER_PUBLIC_KEY_FILE` | with `signed` | Ed25519 or RSA **public** key of the approver |
+| `ZITADEL_MCP_APPROVAL_STORE_DIR` | with `signed` | directory for durable single-use nonce records; shared by replicas, persistent |
+| `ZITADEL_MCP_SECRET_SINK_DIR` | for the 3 secret-returning tools | directory (exists, `0700`, not a symlink) that one-time provider secrets are written to; without it those tools are not advertised |
 | `ZITADEL_MCP_APPROVER_SHARED_KEY_FILE` | **removed** | setting it is a startup error (a shared HMAC key lets the server sign what it verifies) |
 | `ZITADEL_MCP_APPROVAL_TTL_SECONDS` | no | maximum accepted approval lifetime, 30–3600 s, default 600 |
 | `ZITADEL_MCP_AUDIT_LOG` | recommended | JSON-lines audit file for write attempts |
@@ -141,7 +149,13 @@ tool error.
 Every startup failure exits `2` with one line on stderr that names variables,
 never values.
 
-## Human approval — how a write actually works
+## Write policy — how a write actually works
+
+`ZITADEL_MCP_APPROVAL` selects one of two write policies. `apply` without it
+stays on `signed`, so no deployment starts executing unsigned writes because a
+variable is missing.
+
+### `signed` (default)
 
 1. The model calls a write **without** `approval`. Nothing is sent to ZITADEL.
    The answer is a plan:
@@ -150,6 +164,7 @@ never values.
    {"executed": false, "operation": "zitadel_deactivate_user",
     "digest": "<sha256 of operation + canonical arguments>",
     "origin": "https://idp.example.org", "irreversible": false,
+    "approvalPolicy": "signed",
     "arguments": {...redacted...}, "approvalIssuer": "approver@example.org",
     "note": "Nothing was sent to ZITADEL. This server cannot mint the approval itself."}
    ```
@@ -183,6 +198,63 @@ them — keep the private key out of the agent's reach.
 `approve_cli.py` is **not** part of the server image. It is the operator's tool;
 deploying it next to the server would collapse the separation.
 
+### `agent` (explicit opt-in)
+
+Set `ZITADEL_MCP_APPROVAL=agent` to let the calling agent decide:
+
+- a write **executes on the first call**, with no approval argument and no
+  approver key or replay store configured;
+- `dry_run: true` still returns the plan above (`"approvalPolicy": "agent"`,
+  nothing sent) for an agent that wants to show its intention first, and for
+  operators who want a dry run; `dry_run` must be a JSON boolean — `"true"`,
+  `1` and an explicit `null` are refused rather than read as "execute", and only
+  an absent `dry_run` executes;
+- supplying `approval` is refused (`not_applicable`) rather than silently
+  ignored;
+- every attempt is audited with `approvalPolicy: "agent"`;
+- argument validation is unchanged: an invalid id, boolean, role key or unknown
+  argument is refused before ZITADEL is contacted;
+- the canonical arguments and read-backs that make a result trustworthy are
+  unchanged.
+
+The server applies no gate in this mode. The remaining controls are the
+gateway's per-tool allow-list, the service account's ZITADEL permissions, and
+the audit log. `zitadel_list_capabilities` reports the active policy. `agent`
+with `mode=read`, or `agent` with an approver verifier configured, is a startup
+error.
+
+## Secrets
+
+Three tools make ZITADEL issue a credential that is shown once and never again:
+`zitadel_add_machine_secret`, `zitadel_create_api_application` (with `BASIC`)
+and `zitadel_generate_application_secret`. That value must not enter an MCP
+response — from there it reaches the gateway, the model's context, and every
+transcript that keeps either — so it never does:
+
+- with `ZITADEL_MCP_SECRET_SINK_DIR` set, the server writes the value to a new
+  file there (mode `0600`, `O_EXCL`, `O_NOFOLLOW`, fsynced) and the tool result
+  carries `secretFile`, `secretBytes` and `secretSha256Prefix` only;
+- with no sink configured, those three tools are **not advertised**;
+  `zitadel_list_capabilities` lists them under `disabledTools` with the reason,
+  and calling one by name is "unknown tool";
+- a `provider_error` on these three tools never includes the provider's body:
+  a secret issued moments earlier is not a known value, so no scrubber could
+  remove it from an error page that happens to echo it. Status and a bounded
+  `providerCode` survive; the text does not (`providerTextWithheld: true`);
+- the value never appears in a plan, an error message, the audit log or the
+  server log — including the `secret_delivery_failed` error path, where the
+  provider write happened but the sink could not store the value. That error
+  says so (`providerWriteMayHaveOccurred: true`) and reports whether a copy may
+  have reached the disk (`secretMayReachStorage`) instead of claiming nothing
+  happened;
+- the directory is opened with `O_DIRECTORY|O_NOFOLLOW`, checked with `fstat`
+  on that descriptor, and the file is created relative to it (`dir_fd`), so a
+  directory swapped after startup is refused;
+
+Everything else is created without a credential: `create_human_user` never
+sends a password, `create_machine_user` creates an identity with no secret, and
+`create_authorization` grants roles.
+
 ## Running
 
 ```bash
@@ -206,10 +278,13 @@ PYTHONPATH="servers/zitadel-ops/src:servers/zitadel-ops/tests:packages/mcp_http_
 
 The suite is hermetic: an in-process fake serves real HTTPS with a throwaway
 certificate and verifies the real RS256 assertion; no network, no real
-credential, no Docker. It covers the gate, approval verification (including
-forgery, replay, expiry, wrong instance, wrong arguments), MCP `tools/list` and
-`tools/call` in both modes, the end-to-end HTTP stack, fail-closed startup, and
-the read shapes sent upstream.
+credential, no Docker. It covers the gate and both write policies,
+`agent`-mode first-call execution (`tests/test_agent_mode.py`), signed approval
+verification (including forgery, replay, expiry, wrong instance, wrong
+arguments), MCP `tools/list` and `tools/call` in read, signed and agent modes,
+the end-to-end HTTP stack for all three, secret-sink delivery and the
+no-secret-in-response/audit/log rule (`tests/test_secret_sink.py`), fail-closed
+startup, and the read shapes sent upstream.
 
 ## Layout
 
@@ -220,9 +295,10 @@ servers/zitadel-ops/
     settings.py     configuration, key-file parsing, fail-closed rules
     auth.py         RS256 assertion / client-credentials Basic auth + token cache
     client.py       fixed-origin HTTPS client, redirect/proxy refusal, sanitized errors
-    gate.py         effect classification, mode/approval gate, denied operations
-    approval.py     approval verification (public key only; no HMAC mode)
+    gate.py         effect classification, write policy, advertised tool set, denied operations
+    approval.py     signed-approval verification (public key only; no HMAC mode)
     approval_store.py  durable, atomic single-use nonce records
+    secret_sink.py  write-once delivery of provider-created secrets
     approve_cli.py  the approver's separate CLI
     operations.py   typed tools: validation, request bodies, projections
     server.py       MCP wiring, gate-first dispatch, plan, audit

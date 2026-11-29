@@ -37,7 +37,7 @@ import json
 import logging
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 
 from mcp.server.mcpserver import MCPServer
@@ -62,12 +62,21 @@ from .client import (
     sanitize,
     settings_secrets_for,
 )
-from .gate import GateConfig, GateConfigError, classify, mcp_tool_names
+from .gate import (
+    SECRET_RETURNING_OPERATIONS,
+    GateConfig,
+    GateConfigError,
+    classify,
+    mcp_tool_names,
+)
 from .operations import (
+    NO_PROVIDER_TEXT,
+    safe_error_code,
     MAX_ITEMS_IN_RESULT,
     REGISTRY,
     Operation,
     OperationError,
+    SecretDeliveryError,
     build_registry,
     normalize_arguments,
     plan_warnings,
@@ -78,16 +87,6 @@ from .settings import ZitadelSettings
 logger = logging.getLogger("zitadel_ops.server")
 
 SERVER_NAME = "zitadel-ops"
-
-#: Writes whose response carries a credential that ZITADEL will not show again.
-#: The audit line records that this happened, never the value.
-_SECRET_RETURNING_OPERATIONS: frozenset[str] = frozenset(
-    {
-        "zitadel_add_machine_secret",
-        "zitadel_create_api_application",
-        "zitadel_generate_application_secret",
-    }
-)
 
 INSTRUCTIONS = """\
 Read and write access to one self-hosted ZITADEL instance through its v2 APIs, using a \
@@ -103,12 +102,16 @@ irreversible in ZITADEL and is the only delete this server offers. Not implement
 project/application updates and deletions, machine keys and PATs, passwords, MFA, IdP \
 links, and instance settings.
 
-Every write needs an approval signed OUTSIDE this server by the deployment's approver, \
-for the exact operation, arguments and instance origin of the call. Call a write without \
-`approval` and you get the plan; `zitadel-ops-approve sign` recomputes the digest from the \
-operation and arguments it is shown. This server holds only the approver's public key, so \
-it cannot issue or forge that approval. A signature proves the approver key holder signed \
-these arguments; it does not by itself prove a human reviewed them.
+Approval depends on the deployment. When this server is configured with \
+approval=signed, every write needs a token signed OUTSIDE this server for the exact \
+operation, arguments and instance origin; call a write without `approval` to get the \
+plan. When it is configured with approval=agent, writes execute on the first call and \
+the calling agent decides whether to review a plan first with `dry_run`. \
+zitadel_list_capabilities reports which policy is active.
+
+Provider-created secrets (machine-user client secrets, application client secrets) are \
+written to a secret sink on the server and never appear in a tool response; those tools \
+are absent when no sink is configured.
 
 Use zitadel_list_capabilities to see the complete implemented/not-implemented list.
 """
@@ -180,22 +183,77 @@ def _error(code: str, message: str, **extra: Any) -> CallToolResult:
     return _json_result({"error": {"code": code, "message": message, **extra}}, is_error=True)
 
 
+def _strict_dry_run(operation_name: str, supplied: Mapping[str, Any]) -> object:
+    """Validate ``dry_run`` for a call that reached the dispatcher.
+
+    The tools/call middleware has already refused a *present* non-boolean
+    (including ``null``) on the raw JSON, so the only values that arrive here
+    are a real ``bool`` or the SDK's ``None`` filler for an omitted parameter.
+    The check is repeated rather than assumed, because the dispatcher is also
+    reachable directly (embedding, tests) where no middleware ran.
+
+    ``None`` here means "absent" only because an explicit ``null`` never gets
+    past the middleware; calling :meth:`MCPServer.call_tool` in-process bypasses
+    that layer and is treated as absent, which is the documented default.
+    """
+    value = supplied.get("dry_run")
+    if value is None:
+        return False
+    if isinstance(value, bool):
+        return value
+    return _error(
+        "invalid_request",
+        f"`dry_run` must be a JSON boolean (true or false); got {type(value).__name__}. "
+        "Nothing was sent to ZITADEL: pass true for a plan or omit it to execute.",
+        field="dry_run",
+        operation=operation_name,
+    )
+
+
 def plan_for(
     operation: Operation,
     arguments: Mapping[str, Any],
     settings: ZitadelSettings,
     approver_issuer: str | None,
+    *,
+    approval_policy: str = "signed",
 ) -> dict[str, Any]:
     """The description of a write that has not executed. Contains no token.
 
     ``arguments`` must already be canonical (:func:`~zitadel_ops.operations.normalize_arguments`);
-    the digest printed here is the digest of the values that will execute, so
-    what the approver signs cannot describe a different call from the one the
-    handler makes.
+    the digest printed here is the digest of the values that would execute, so
+    what an approver signs cannot describe a different call from the one the
+    handler makes. Under ``approval=agent`` the plan is information: the same
+    call without ``dry_run`` executes, and the agent decides whether to ask.
     """
     origin = settings.api_origin
     digest = canonical_digest(operation.name, arguments)
     sensitive = sensitive_paths(arguments)
+    if approval_policy == "agent":
+        how_to_approve = (
+            "This deployment is agent-directed (ZITADEL_MCP_APPROVAL=agent): no signature "
+            "is required and the calling agent decides whether the write should happen. "
+            "Review this plan, then repeat the call with the same arguments and without "
+            "`dry_run` to execute it. Argument values are already normalised; changing any "
+            "of them describes a different write."
+        )
+        note = (
+            "Nothing was sent to ZITADEL yet because this call set dry_run. Without "
+            "dry_run the same call executes immediately."
+        )
+    else:
+        how_to_approve = (
+            "Have the deployment's approver issue an approval with `zitadel-ops-approve sign "
+            "--operation <operation> --arguments-file <this plan's arguments> --origin <origin>`. "
+            "The signer recomputes the digest from the operation and arguments it is shown "
+            "(it does not accept an opaque digest), so what is signed is the plan printed here. "
+            "Then repeat this call with the same arguments plus the returned `approval` object. "
+            "Argument values are bound: changing any of them changes the digest and invalidates "
+            "the approval. These arguments are already normalised (whitespace trimmed, "
+            "list arguments as the exact list that will be sent), and the server normalises "
+            "the repeat call the same way, so sign them exactly as printed."
+        )
+        note = "Nothing was sent to ZITADEL. This server cannot mint the approval itself."
     plan: dict[str, Any] = {
         "executed": False,
         "operation": operation.name,
@@ -206,20 +264,17 @@ def plan_for(
         "sensitiveArguments": sensitive,
         "digest": digest,
         "origin": origin,
+        "approvalPolicy": approval_policy,
         "approvalIssuer": approver_issuer,
-        "howToApprove": (
-            "Have the deployment's approver issue an approval with `zitadel-ops-approve sign "
-            "--operation <operation> --arguments-file <this plan's arguments> --origin <origin>`. "
-            "The signer recomputes the digest from the operation and arguments it is shown "
-            "(it does not accept an opaque digest), so what is signed is the plan printed here. "
-            "Then repeat this call with the same arguments plus the returned `approval` object. "
-            "Argument values are bound: changing any of them changes the digest and invalidates "
-            "the approval. These arguments are already normalised (whitespace trimmed, "
-            "list arguments as the exact list that will be sent), and the server normalises "
-            "the repeat call the same way, so sign them exactly as printed."
-        ),
-        "note": "Nothing was sent to ZITADEL. This server cannot mint the approval itself.",
+        "howToApprove": how_to_approve,
+        "note": note,
     }
+    if operation.name in SECRET_RETURNING_OPERATIONS:
+        plan["secretHandling"] = (
+            "This operation makes ZITADEL issue a secret. The value is written to the "
+            "server's secret sink (ZITADEL_MCP_SECRET_SINK_DIR) and is not returned in "
+            "the tool response."
+        )
     warnings = plan_warnings(operation, arguments)
     if operation.irreversible:
         warnings.insert(0, "This operation is irreversible in ZITADEL.")
@@ -244,16 +299,37 @@ def build_server(
     ``client_factory`` exists so tests can inject a fake client without a
     network. The real client is constructed lazily on the first call that needs
     it, so ``initialize``/``tools/list`` never touch the credential.
+
+    Two arrangements are refused here as well as at startup, because a caller
+    building the server directly must not be able to weaken them:
+
+    * ``approval=signed`` without a verifier or without a durable replay store
+      (a per-process nonce set is replayable after a restart and across
+      replicas);
+    * ``approval=agent`` with a verifier (a misconfigured mix would make the
+      active policy ambiguous).
+
+    Secret-returning tools are advertised only when ``settings.secret_sink`` is
+    set; the server refuses to build if that list and the capability clash.
     """
-    if gate.serves_writes and verifier is None:
-        # Defence in depth: load_gate already refuses this combination.
-        raise GateConfigError("writes require an approval verifier")
-    if gate.serves_writes and replay_store is None:
+    if gate.requires_signed_approval and verifier is None:
+        # Defence in depth: load_gate already resolves the policy.
+        raise GateConfigError(
+            "approval=signed requires an approval verifier; configure the approver's "
+            "public key or choose ZITADEL_MCP_APPROVAL=agent explicitly"
+        )
+    if gate.requires_signed_approval and replay_store is None:
         # A per-process nonce set is replayable after a restart and across
-        # replicas. Without a durable store, do not serve writes at all.
+        # replicas. Without a durable store, do not serve signed writes at all.
         raise GateConfigError(
             "writes require a durable approval replay store; refusing to execute writes "
             "with process-local replay protection"
+        )
+    if gate.agent_directed and (verifier is not None or replay_store is not None):
+        raise GateConfigError(
+            "approval=agent serves writes without signatures, so an approval verifier or "
+            "replay store must not be configured; it would not be used and would misstate "
+            "the policy in force"
         )
     registry = build_registry()
     sink = audit or AuditSink(None)
@@ -326,9 +402,37 @@ def build_server(
         except GateConfigError as exc:  # pragma: no cover - registry is checked at startup
             return _error("not_permitted", str(exc))
 
+        if operation.name == "zitadel_list_capabilities":
+            # The capability report describes *this server's* configuration. It
+            # is a read, so this is not a gate bypass; the active GateConfig is
+            # injected out-of-band rather than re-derived from the environment,
+            # which can differ from how this object was built (tests, embedding).
+            # It travels in its own parameter, so it never looks like an
+            # operation argument.
+            return _capabilities(operation, gate)
+
+        # ``dry_run`` is a control flag whose only safe meaning is "do not
+        # execute". Three states must stay distinct:
+        #   * key absent           → execute (documented default);
+        #   * key is a JSON bool   → that boolean;
+        #   * key present, any other value (including ``null``) → refused.
+        # A present non-boolean (``null`` included) has already been refused by
+        # the tools/call middleware, which sees the unvalidated JSON; this is
+        # the dispatcher-level backstop, also used by direct callers (tests,
+        # embedding). Never reached by a malformed value over the wire.
+        dry_run = _strict_dry_run(operation_name, arguments)
+        if isinstance(dry_run, CallToolResult):
+            return dry_run
         supplied = {k: v for k, v in arguments.items() if v is not None}
-        dry_run = supplied.pop("dry_run", False)
+        supplied.pop("dry_run", None)
         approval = supplied.pop("approval", None)
+        if approval is not None and not isinstance(approval, Mapping):
+            return _error(
+                "invalid_request",
+                "`approval` must be an approval object as returned by the approver, not "
+                f"{type(approval).__name__}",
+                field="approval",
+            )
 
         try:
             # One canonical form, computed before the digest, the plan, the
@@ -368,8 +472,38 @@ def build_server(
 
         # -- write, pre-execution ----------------------------------------
         approver_issuer = verifier.issuer if verifier else None
+        if gate.agent_directed:
+            # Agent-directed policy: no signature is required. `dry_run` is the
+            # agent's own review step; anything else executes now.
+            if approval is not None:
+                return _error(
+                    "not_applicable",
+                    "this deployment is agent-directed (ZITADEL_MCP_APPROVAL=agent): an "
+                    "`approval` token is not used. Omit it to execute, or pass dry_run=true "
+                    "for a plan.",
+                )
+            if dry_run:
+                return _json_result(
+                    plan_for(
+                        operation,
+                        supplied,
+                        settings,
+                        approver_issuer,
+                        approval_policy=gate.approval,
+                    )
+                )
+            return _run(operation, supplied)
+
         if dry_run or approval is None:
-            return _json_result(plan_for(operation, supplied, settings, approver_issuer))
+            return _json_result(
+                plan_for(
+                    operation,
+                    supplied,
+                    settings,
+                    approver_issuer,
+                    approval_policy=gate.approval,
+                )
+            )
 
         assert verifier is not None and replay_store is not None
         try:
@@ -430,6 +564,10 @@ def build_server(
             return _error(code, message, digest=canonical_digest(operation.name, supplied))
         return _run(operation, supplied, approval_claims=claims)
 
+    def _capabilities(operation: Operation, active_gate: GateConfig) -> CallToolResult:
+        """Run the capability report with this server's gate, not the environment's."""
+        return _run(operation, {"__server_context": {"gate": active_gate}})
+
     def _run(operation: Operation, supplied: Mapping[str, Any], *, approval_claims: Mapping[str, Any] | None = None) -> CallToolResult:
         started = clock()
         try:
@@ -449,13 +587,43 @@ def build_server(
         except AmbiguousWrite as exc:
             _audit_write(operation, supplied, "ambiguous", None, approval_claims, started)
             return _error("ambiguous", _scrub_credential_error(exc, settings))
+        except SecretDeliveryError as exc:
+            # The provider write happened and the secret is gone. This is not a
+            # success and not a retryable failure of the same call: say exactly
+            # what exists and what must be rotated.
+            _audit_write(operation, supplied, "secret_delivery_failed", None, approval_claims, started)
+            return _error(
+                "secret_delivery_failed",
+                str(exc),
+                # True only when the sink could not confirm the bytes are gone
+                # (a failed fsync). The provider write happened either way.
+                secretMayReachStorage=bool(getattr(exc, "effect_possible", False)),
+                providerWriteMayHaveOccurred=True,
+            )
         except ZitadelAPIError as exc:
             _audit_write(operation, supplied, "provider_error", exc.status, approval_claims, started)
+            if operation.name in SECRET_RETURNING_OPERATIONS:
+                # This operation may have just issued a secret, and the provider
+                # body is free text that could carry it (an echo of the request,
+                # a gateway error page). Do not publish it: no str(exc), no
+                # body, no attempt to scrub "known" secrets (the new one is not
+                # known). Status and a bounded identifier code still travel as
+                # structure so the caller can tell 401 from 409.
+                return _error(
+                    "provider_error",
+                    NO_PROVIDER_TEXT.format(
+                        operation=operation.name, status=exc.status
+                    ),
+                    httpStatus=exc.status,
+                    providerCode=safe_error_code(exc.code),
+                    denied=exc.status in (401, 403),
+                    providerTextWithheld=True,
+                )
             return _error(
                 "provider_error",
-                str(exc),
+                _scrub_credential_error(exc, settings),
                 httpStatus=exc.status,
-                providerCode=exc.code,
+                providerCode=safe_error_code(exc.code),
                 # 401/403 are the provider refusing this service account; a
                 # 404/409/5xx is a different problem. The caller needs to tell
                 # "not allowed" from "wrong id" without parsing text.
@@ -470,6 +638,18 @@ def build_server(
             # fail-closed rather than raising through the transport.
             _audit_write(operation, supplied, "invalid_request", None, approval_claims, started)
             return _error("invalid_request", str(exc))
+        except Exception as exc:  # noqa: BLE001 - never render provider material
+            # Last line of defence for the secret rule: an unexpected handler
+            # failure may carry the provider's response (and therefore a
+            # freshly issued credential) in its message. Nothing about it is
+            # echoed; the caller is told to check the instance.
+            _audit_write(operation, supplied, "unexpected_error", None, approval_claims, started)
+            logger.error("operation=%s failed unexpectedly (%s)", operation.name, type(exc).__name__)
+            return _error(
+                "internal_error",
+                "the operation failed after it was sent; no provider response is reproduced "
+                "here. Check the instance for the result before retrying.",
+            )
         if operation.effect == "write":
             _audit_write(operation, supplied, "ok", None, approval_claims, started)
             logger.info(
@@ -503,6 +683,7 @@ def build_server(
                 "instance": settings.api_origin,
                 "digest": canonical_digest(operation.name, supplied),
                 "actor": settings.actor,
+                "approvalPolicy": gate.approval,
                 "approvalIssuer": (claims or {}).get("iss"),
                 "approvalNonce": (claims or {}).get("nonce"),
                 "outcome": outcome,
@@ -510,15 +691,15 @@ def build_server(
                 **({"sensitiveArgs": sensitive} if sensitive else {}),
                 **(
                     {"resultNote": "response contained a secret; value not logged"}
-                    if operation.name in _SECRET_RETURNING_OPERATIONS
+                    if operation.name in SECRET_RETURNING_OPERATIONS
                     else {}
                 ),
                 "durationMs": int((clock() - started) * 1000),
             }
         )
 
-    advertised = set(mcp_tool_names(gate))
-    tools = [_build_tool(registry[name], dispatch) for name in sorted(advertised)]
+    advertised = set(mcp_tool_names(gate, secret_sink=settings.secret_sink is not None))
+    tools = [_build_tool(registry[name], dispatch, gate) for name in sorted(advertised)]
 
     return MCPServer(
         name=SERVER_NAME,
@@ -559,6 +740,22 @@ def reject_undeclared(registry: Mapping[str, Operation], advertised: set[str]) -
                     f"unknown argument(s): {', '.join(unknown)}",
                     accepted=sorted(declared),
                 )
+            # The SDK validates every declared parameter and fills an OMITTED
+            # one with ``None``, so by the time the tool body runs "absent" and
+            # "explicit null" are indistinguishable. This middleware sees the raw
+            # JSON, where they are not: ``dry_run`` present with anything other
+            # than a boolean (``null`` included) is refused here, before
+            # validation, before canonicalisation, before any provider call.
+            # Absence still means "execute" — the documented default.
+            if "dry_run" in arguments and not isinstance(arguments["dry_run"], bool):
+                return _error(
+                    "invalid_request",
+                    "`dry_run` must be a JSON boolean (true or false); got "
+                    f"{'null' if arguments['dry_run'] is None else type(arguments['dry_run']).__name__}. "
+                    "Nothing was sent to ZITADEL: pass true for a plan or omit it to execute.",
+                    field="dry_run",
+                    operation=name,
+                )
         return await call_next(ctx)
 
     return middleware
@@ -571,7 +768,7 @@ def _parameter_names(operation: Operation) -> list[str]:
     return names
 
 
-def _build_tool(operation: Operation, dispatch: Callable[[str, dict[str, Any]], Awaitable[Any]]) -> Tool:
+def _build_tool(operation: Operation, dispatch: Callable[[str, dict[str, Any]], Awaitable[Any]], gate: GateConfig) -> Tool:
     """Turn one operation into an SDK ``Tool`` with an explicit signature.
 
     Parameters are annotated ``Any`` so the SDK does not coerce ``"10"`` to
@@ -587,10 +784,16 @@ def _build_tool(operation: Operation, dispatch: Callable[[str, dict[str, Any]], 
 
     description = operation.description
     if operation.effect == "write":
-        description += (
-            "\n\nWrite operation. Call without `approval` for the plan and digest; the "
-            "approval must be issued outside this server for that digest."
-        )
+        if gate.agent_directed:
+            description += (
+                "\n\nWrite operation. This deployment is agent-directed: repeating the call "
+                "without `dry_run` executes it; `dry_run: true` returns the plan first."
+            )
+        else:
+            description += (
+                "\n\nWrite operation. Call without `approval` for the plan and digest; the "
+                "approval must be issued outside this server for that digest."
+            )
         if operation.irreversible:
             description += " IRREVERSIBLE."
 
@@ -609,6 +812,21 @@ def _build_tool(operation: Operation, dispatch: Callable[[str, dict[str, Any]], 
 
 
 def _make_signature(params: Sequence[str]) -> inspect.Signature:
+    """A signature whose every parameter is **required** and explicit-null only.
+
+    The SDK fills every *optional* declared parameter with ``None`` when a
+    caller omits it, so with optional parameters "absent" and "explicit null"
+    are indistinguishable and every call looks like ``dry_run=None``. Declaring
+    the parameters required moves that decision into schema validation: a value
+    that arrives as ``None`` was sent by the caller, and one that was not sent
+    never appears; an explicit ``null`` is refused by the tools/call middleware,
+    which sees the raw JSON before validation.
+
+    The signature defaults stay ``None`` so direct calls to the tool body remain
+    valid; the SDK fills an omitted parameter with ``None`` during validation,
+    which is why the raw-presence rule for ``dry_run`` lives in the tools/call
+    middleware (see :func:`reject_undeclared`) rather than here.
+    """
     return inspect.Signature(
         [
             inspect.Parameter(name, kind=inspect.Parameter.KEYWORD_ONLY, default=None, annotation=Any)

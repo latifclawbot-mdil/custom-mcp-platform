@@ -91,6 +91,11 @@ class _State:
         # 404 or a USER_STATE_DELETED read model, and can refuse with 403.
         self.delete_status: int | None = None
         self.delete_readback: str = "state"  # "state" | "404" | "403" | "500" | "active"
+        #: Artificially fail a Connect method: ``{method: (status, body)}``. The
+        #: body is provider-controlled free text by design — tests assert that
+        #: nothing from it is echoed to a caller that may have just been issued
+        #: a secret.
+        self.connect_failures: dict[str, tuple[int, dict[str, Any]]] = {}
         self.users: dict[str, dict[str, Any]] = {
             "200000000000000001": {
                 "userId": "200000000000000001",
@@ -401,6 +406,11 @@ def _make_handler(state: _State, service_user_id: str, public_keys: dict[str, st
                 self._create_application(payload)
                 return
             if path == "/zitadel.application.v2.ApplicationService/GetApplication":
+                failure = state.connect_failures.get("GetApplication")
+                if failure is not None:
+                    status, body = failure
+                    self._json(status, body)
+                    return
                 with state.lock:
                     app = state.applications.get(str(payload.get("applicationId")))
                 if app is None:
@@ -604,6 +614,11 @@ def _make_handler(state: _State, service_user_id: str, public_keys: dict[str, st
             self._json(200, {"details": {"sequence": 12, "resourceOwner": "100000000000000001"}})
 
         def _add_machine_secret(self, user_id: str) -> None:
+            failure = state.connect_failures.get("AddMachineSecret")
+            if failure is not None:
+                status, body = failure
+                self._json(status, body)
+                return
             with state.lock:
                 user = state.users.get(user_id)
                 if user is None:
@@ -618,6 +633,11 @@ def _make_handler(state: _State, service_user_id: str, public_keys: dict[str, st
             self._json(200, {"creationDate": _fmt(_user_epoch(20)), "clientSecret": secret})
 
         def _create_application(self, payload: dict[str, Any]) -> None:
+            failure = state.connect_failures.get("CreateApplication")
+            if failure is not None:
+                status, body = failure
+                self._json(status, body)
+                return
             project_id = payload.get("projectId")
             name = payload.get("name")
             api = payload.get("apiConfiguration")
@@ -656,6 +676,13 @@ def _make_handler(state: _State, service_user_id: str, public_keys: dict[str, st
         def _generate_application_secret(self, payload: dict[str, Any]) -> None:
             application_id = payload.get("applicationId")
             project_id = payload.get("projectId")
+            failure = state.connect_failures.get("GenerateClientSecret")
+            if failure is not None:
+                # A provider that issued (or is about to issue) a secret and then
+                # failed: its body may mention the credential. Deliberately so.
+                status, body = failure
+                self._json(status, body)
+                return
             with state.lock:
                 app = state.applications.get(str(application_id))
                 if app is None or app["projectId"] != project_id:

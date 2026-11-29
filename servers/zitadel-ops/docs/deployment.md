@@ -11,8 +11,9 @@ live integration.
 ```
 LiteLLM gateway ──bearer──> [private network] ──> zitadel-ops (HTTP, :8080)
                                                      │  service-account key (file, 0600)
-                                                     │  approver public key (file, 0644)
-                                                     │  approval replay store (volume, rw)
+                                                     │  approver public key (file, 0644)  [signed mode only]
+                                                     │  approval replay store (volume, rw) [signed mode only]
+                                                     │  secret sink (volume, 0700)        [optional]
                                                      ▼
                                           https://<instance>  (ZITADEL 4.20.5)
 ```
@@ -23,7 +24,12 @@ platform's other writers.
 
 ## Host and organization separation to preserve
 
-- **The approver private key must never be mounted here.** Only
+- **Choose the write policy deliberately.** `ZITADEL_MCP_APPROVAL=signed` keeps
+  a separate approver in the loop; `ZITADEL_MCP_APPROVAL=agent` lets the calling
+  agent decide and executes a write on the first call. `apply` alone defaults to
+  `signed`, so nothing starts executing writes unsigned unless the policy is
+  named. See "Write policy" below before choosing.
+- **In signed mode, the approver private key must never be mounted here.** Only
   `approver.pub` goes into the container. The private half lives with the
   operator (a laptop, an ops workflow) and is used by `zitadel-ops-approve`.
   It must also be out of reach of whatever process the calling agent can run —
@@ -73,10 +79,13 @@ The credentials file is `{"client_id": "...", "client_secret": "..."}`, owned by
 Shared, in both shapes:
 
 ```
-ZITADEL_MCP_APPROVAL=signed
-ZITADEL_MCP_APPROVER_ISSUER=approver@<org>
-ZITADEL_MCP_APPROVER_PUBLIC_KEY_FILE=/etc/zitadel-ops/approver.pub
-ZITADEL_MCP_APPROVAL_STORE_DIR=/var/lib/zitadel-ops/approvals
+ZITADEL_MCP_APPROVAL=agent              # or signed (see "Write policy")
+# signed only:
+# ZITADEL_MCP_APPROVER_ISSUER=approver@<org>
+# ZITADEL_MCP_APPROVER_PUBLIC_KEY_FILE=/etc/zitadel-ops/approver.pub
+# ZITADEL_MCP_APPROVAL_STORE_DIR=/var/lib/zitadel-ops/approvals
+# optional; without it the three secret-returning tools are not advertised:
+ZITADEL_MCP_SECRET_SINK_DIR=/var/lib/zitadel-ops/secrets
 ZITADEL_MCP_AUDIT_LOG=/var/log/zitadel-ops/audit.jsonl
 MCP_HTTP_AUTH_TOKEN_FILE=/run/secrets/mcp-http-token
 MCP_HTTP_ALLOWED_HOSTS=zitadel-ops,127.0.0.1
@@ -89,19 +98,72 @@ startup refusal. `ZITADEL_USER_AGENT` is optional and only needed if the edge
 refuses the default agent.
 
 Start in `ZITADEL_MCP_MODE=read` first; switch to `apply` after the read tools
-are verified against the real instance.
+are verified against the real instance, with the write policy that deployment
+is meant to have.
 
 `ZITADEL_MCP_APPROVAL_SECRET_FILE` and `ZITADEL_MCP_APPROVER_SHARED_KEY_FILE`
 are **gone**. Setting the shared key file is a startup error, and
 `ZITADEL_MCP_APPROVAL=hmac` refuses to start: a shared key would let the server
 compute the signature it checks.
 
-## The approval replay store (required for writes)
+## Write policy
+
+`ZITADEL_MCP_MODE=apply` serves writes. `ZITADEL_MCP_APPROVAL` says what has to
+happen before one executes:
+
+| Value | With `apply` | Needs |
+| --- | --- | --- |
+| `signed` (**default**) | a write without a valid approval returns a plan and executes nothing; an approval is a token signed outside this server for the exact operation, arguments and origin | approver issuer, approver **public** key, replay store |
+| `agent` (explicit opt-in) | a write **executes on the first call**; the calling agent decides whether to plan first with `dry_run: true` | nothing extra |
+| `none` | refused at startup (`apply` with no stated policy) | — |
+
+`ZITADEL_MCP_APPROVAL=agent` is the policy where the server does not gate
+writes: the agent is trusted to judge, and the controls that remain are the
+tool allow-list at the gateway, the service account's ZITADEL permissions, the
+audit log (every attempt is recorded with `approvalPolicy: "agent"`), and the
+still-validated arguments. It does **not** make a destructive write safe; it
+moves the decision to the caller. `zitadel_list_capabilities` reports the active
+policy. `agent` with `mode=read` is a startup error, and `agent` with a verifier
+configured is refused rather than silently ignoring the key.
+
+## Secret sink (required for the secret-returning tools)
+
+`ZITADEL_MCP_SECRET_SINK_DIR` is the only place a provider-created secret is
+allowed to go. ZITADEL returns three credentials once and never again —
+`AddSecret`, an API application's client secret from `CreateApplication`, and a
+rotated `GenerateClientSecret`. Returning those through the MCP response would
+put a live credential in a model's context and in every transcript, so:
+
+- with **no** sink configured, `zitadel_add_machine_secret`,
+  `zitadel_create_api_application` and `zitadel_generate_application_secret` are
+  **not advertised**, and `zitadel_list_capabilities` says why. Those three are
+  `disabledTools` and nothing else is;
+- with a sink, the tool writes the value to a new file in that directory (mode
+  `0600`, `O_EXCL`, `O_NOFOLLOW`, fsynced) and returns `secretFile`,
+  `secretBytes` and `secretSha256Prefix` — never the value. A failed write is
+  reported as `secret_delivery_failed` and the value is discarded.
+
+The directory must already exist, be a real directory (not a symlink), be mode
+`0700` or stricter and owned by uid `10001` (or root). It is opened with
+`O_DIRECTORY|O_NOFOLLOW` and re-checked with `fstat` on that descriptor on every
+delivery, and the secret file is created relative to it (`dir_fd`), so a
+directory swapped after startup is refused rather than written into. It is a
+filesystem location, not encryption: put it on a volume your secret handling
+already treats as sensitive, and move files out promptly.
+
+A failed delivery is reported as `secret_delivery_failed` with
+`providerWriteMayHaveOccurred: true` and `secretMayReachStorage` saying whether
+bytes could have reached the disk. The provider write (and, for a rotation, the
+old credential's revocation) has already happened at that point: rotate or
+re-issue once the sink is healthy.
+
+## The approval replay store (required in signed mode)
 
 `ZITADEL_MCP_APPROVAL_STORE_DIR` is where consumed approval nonces are recorded.
-It is **required** in `apply` mode: without it the server refuses to start,
-because a process-local set allows a replay after a restart or from a second
-replica.
+It is **required** when `ZITADEL_MCP_APPROVAL=signed` (the `apply` default):
+without it the server refuses to start, because a process-local set allows a
+replay after a restart or from a second replica. `agent` mode neither needs nor
+consults it.
 
 Requirements:
 
@@ -152,6 +214,13 @@ ZITADEL service-account credential was used for that test.
 
 ## Approval workflow for an operator
 
+In `agent` mode there is no approval step: the model calls the write and it
+executes. A model that wants to show its plan first, or an operator who wants a
+dry run, passes `dry_run: true` and gets the plan (operation, redacted
+arguments, origin, digest) with nothing sent.
+
+In `signed` mode:
+
 1. The model calls a write without `approval`; the response is a plan with the
    operation, the (redacted) arguments, the instance origin and the digest.
 2. Save the plan's `arguments` object to a file (or pass it inline).
@@ -183,17 +252,26 @@ refuses it (`approval_mismatch`). Every approval works once.
 ```json
 {"ts": 1795779000.1, "operation": "zitadel_deactivate_user",
  "instance": "https://<instance>", "digest": "…", "actor": "<service user>",
- "approvalIssuer": "approver@<org>", "approvalNonce": "…",
+ "approvalPolicy": "agent", "approvalIssuer": null, "approvalNonce": null,
  "outcome": "ok", "httpStatus": null, "durationMs": 84}
 ```
 
-Outcomes: `ok`, `refused` (no/bad/replayed approval), `provider_error` (includes
-`httpStatus`), `transport_error`, `invalid_request`, `ambiguous`. Plans (no
-approval supplied) are not logged — they contact nothing. Argument values are
-never logged (the digest binds them); operations that return a newly generated
-secret add `resultNote: "response contained a secret; value not logged"`. Give
-the file a writable volume; a write failure is logged to stderr and does not
-fail an already-executed write.
+Outcomes: `ok`, `refused` (signed mode: no/bad/replayed approval),
+`provider_error` (includes `httpStatus`), `transport_error`, `invalid_request`,
+`ambiguous`, `secret_delivery_failed` (the provider issued a secret and the sink
+could not store it; the tool error also carries `secretMayReachStorage` and
+`providerWriteMayHaveOccurred`), `unexpected_error`.
+
+For the three secret-returning operations a `provider_error` response carries
+`httpStatus`, `providerCode` and `providerTextWithheld: true` — never the
+provider's message, which can echo a credential issued in the same call. The
+audit line for those outcomes records the status only. In `agent` mode `approvalIssuer` and
+`approvalNonce` are `null`; `approvalPolicy` always names the active policy.
+`dry_run` plans are not logged — they contact nothing. Argument values are never
+logged (the digest binds them); operations that make the provider issue a secret
+add `resultNote: "response contained a secret; value not logged"`, and the value
+is never in the line. Give the file a writable volume; a write failure is logged
+to stderr and does not fail an already-executed write.
 
 ## Gateway registration
 
@@ -201,5 +279,8 @@ Register the server in LiteLLM's MCP list with the bearer token and URL
 `http://zitadel-ops:8080/mcp`, and grant **per tool** what each agent needs:
 the read tools are harmless, the M2M provisioning tools (service accounts,
 secrets, applications, role assignments) and `zitadel_delete_user` are not.
-An unapproved write returns the plan rather than executing — the safe failure —
-but the approval is what stops execution, not the gateway.
+
+In `agent` mode the gateway's per-tool allow-list is the main remaining control
+on *which* writes an agent can perform at all — the server will execute an
+allowed tool on the first call. In `signed` mode an unapproved write returns the
+plan rather than executing, and the approval is what stops execution.

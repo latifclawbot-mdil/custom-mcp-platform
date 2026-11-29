@@ -42,15 +42,25 @@ from .arguments import (
 )
 from .auth import ZITADEL_API_AUDIENCE_SCOPE
 from .client import ZitadelAPIError, ZitadelClient, ZitadelTransportError
-from .gate import PERMITTED_DELETES, Effect
+from .gate import (
+    PERMITTED_DELETES,
+    SECRET_RETURNING_OPERATIONS,
+    Effect,
+    disabled_tool_reasons,
+    load_gate,
+)
+from .secret_sink import SecretSinkError
 
 __all__ = [
     "MAX_ITEMS_IN_RESULT",
+    "NO_PROVIDER_TEXT",
     "OperationError",
+    "SecretDeliveryError",
     "ToolResult",
     "build_registry",
     "normalize_arguments",
     "plan_warnings",
+    "safe_error_code",
     "validate_arguments",
     "validate_id",
 ]
@@ -106,6 +116,55 @@ class OperationError(RuntimeError):
     def __init__(self, message: str, *, field: str | None = None) -> None:
         super().__init__(message)
         self.field = field
+
+
+class SecretDeliveryError(RuntimeError):
+    """ZITADEL issued a secret and the configured sink could not store it.
+
+    This is deliberately distinct from :class:`OperationError`: the provider
+    write already happened (and, for a rotation, already invalidated the old
+    credential), so the caller must not read this as "nothing happened, retry
+    the same way". The message never contains the secret.
+
+    ``effect_possible`` carries the sink's own verdict: ``True`` when the
+    failure came after bytes may have reached the file (a failed fsync), i.e. a
+    copy may exist on disk even though the delivery is reported as failed.
+    """
+
+    def __init__(self, message: str, *, effect_possible: bool = False) -> None:
+        super().__init__(message)
+        self.effect_possible = effect_possible
+
+
+#: Provider error codes are identifiers; anything else is provider free text.
+_SAFE_ERROR_CODE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+
+
+#: Provider error codes are identifiers. Anything else in that field is
+#: provider free text and is dropped rather than echoed.
+_SAFE_ERROR_CODE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+
+#: The only sentence a secret-returning operation may show for a provider
+#: failure. It names no free text from the response; callers get status and code
+#: as structured fields.
+NO_PROVIDER_TEXT = (
+    "{operation} failed with HTTP {status}; the provider's error text is not "
+    "reproduced because this operation may have issued a secret. Check the "
+    "instance before retrying."
+)
+
+
+def safe_error_code(code: Any) -> str | None:
+    """Return ``code`` only if it is an identifier-shaped value.
+
+    A provider ``code`` field is normally something like ``invalid_argument``,
+    but nothing stops an instance or a proxy from putting a message (or an echo
+    of the request) there. Only identifier-shaped values survive; everything
+    else becomes ``None`` rather than a string a model would read.
+    """
+    if isinstance(code, str) and _SAFE_ERROR_CODE.fullmatch(code):
+        return code
+    return None
 
 
 @dataclass(frozen=True)
@@ -766,14 +825,37 @@ def create_machine_user(client: ZitadelClient, arguments: Mapping[str, Any]) -> 
     )
 
 
+def _deliver_secret(settings: Any, *, label: str, value: str) -> dict[str, Any]:
+    """Hand a provider-created secret to the configured sink, never the caller.
+
+    The tool is advertised only when ``settings.secret_sink`` is set (see
+    :func:`zitadel_ops.gate.mcp_tool_names`), so the ``None`` branch is a
+    defence-in-depth refusal rather than an expected state. On failure the
+    exception message is sink metadata only; the value is dropped with the
+    frame.
+    """
+    sink = getattr(settings, "secret_sink", None)
+    if sink is None:
+        raise SecretDeliveryError(
+            "this deployment has no secret sink, so the provider-created secret was "
+            "discarded instead of being returned. Configure ZITADEL_MCP_SECRET_SINK_DIR "
+            "and issue a new secret."
+        )
+    try:
+        return sink.deliver(label=label, value=value)
+    except SecretSinkError as exc:
+        error = SecretDeliveryError(str(exc))
+        error.effect_possible = exc.effect_possible
+        raise error from None
+
+
 def add_machine_secret(client: ZitadelClient, arguments: Mapping[str, Any]) -> ToolResult:
     """Generate a client secret for an existing machine user.
 
     ``AddSecret`` → ``POST /v2/users/{user_id}/secret`` with an empty body.
     The response carries ``clientSecret`` **once**; ZITADEL cannot return it
-    again. The secret is read back (as the provider response) and then verified
-    from the response body before it is placed in the tool result — it is
-    redacted from the audit line by the server layer.
+    again. The value is written to the configured secret sink and only the
+    file's path, size and fingerprint enter the tool result — never the value.
 
     ``AddSecretRequest`` in the pinned protos has no field that discards the
     user's existing secret, so calling it on a machine user that already has
@@ -797,18 +879,32 @@ def add_machine_secret(client: ZitadelClient, arguments: Mapping[str, Any]) -> T
     if not isinstance(payload, Mapping) or not isinstance(payload.get("clientSecret"), str) or not payload["clientSecret"]:
         raise OperationError("instance returned no client secret; nothing was stored and it cannot be retrieved again")
     secret = payload["clientSecret"]
+    try:
+        delivery = _deliver_secret(
+            client._settings, label=f"machine-secret-{user_id}", value=secret
+        )
+    except SecretDeliveryError as exc:
+        raise SecretDeliveryError(
+            f"ZITADEL issued a client secret for user {user_id}, but it could not be "
+            f"written to the secret sink ({exc}). The value was discarded and cannot be "
+            "retrieved from ZITADEL; any previous secret for this user is no longer "
+            "valid. Call again to issue a new one.",
+            effect_possible=exc.effect_possible,
+        ) from None
     return ToolResult(
         {
             "userId": user_id,
             "clientId": user.get("username"),
-            "clientSecret": secret,
+            **delivery,
             "creationDate": payload.get("creationDate"),
             "secretIsShownOnce": True,
+            "secretReturnedInResponse": False,
             "replacedExistingSecret": replaced_existing,
             "handling": (
-                "This response is the only time the secret is available. Store it in the "
-                "consumer's secret store now; it is not retrievable from ZITADEL afterwards. "
-                "It is redacted from the server audit log."
+                "The client secret was written to secretFile by this server and is NOT "
+                "included in this response. ZITADEL will not show it again: move it into "
+                "the consumer's secret store and delete the file. It is never written to "
+                "the server audit log."
                 + (
                     " Any secret this service account held before is no longer valid."
                     if replaced_existing
@@ -849,7 +945,30 @@ def create_api_application(client: ZitadelClient, arguments: Mapping[str, Any]) 
     api = payload.get("apiConfiguration") if isinstance(payload.get("apiConfiguration"), Mapping) else {}
     client_id = api.get("clientId")
     client_secret = api.get("clientSecret")
-    verified, verification = _verify_application(client, application_id, project_id, name)
+    # DELIVER THE SECRET FIRST. The read-back below is an extra provider round
+    # trip, and anything that throws there would destroy the only copy of a
+    # credential ZITADEL will never show again. Nothing between here and the
+    # sink write may raise for a reason that loses the value.
+    delivery: dict[str, Any] | None = None
+    if isinstance(client_secret, str) and client_secret:
+        try:
+            delivery = _deliver_secret(
+                client._settings,
+                label=f"application-secret-{application_id}",
+                value=client_secret,
+            )
+        except SecretDeliveryError as exc:
+            raise SecretDeliveryError(
+                f"ZITADEL created application {application_id} and issued a client secret, "
+                f"but it could not be written to the secret sink ({exc}). The value was "
+                "discarded and cannot be retrieved; the application exists. Rotate its "
+                "secret with zitadel_generate_application_secret once the sink is usable.",
+                effect_possible=exc.effect_possible,
+            ) from None
+    try:
+        verified, verification = _verify_application(client, application_id, project_id, name)
+    except Exception as exc:  # noqa: BLE001 - the create and the secret are already facts
+        verified, verification = _unexpected_readback_failure(exc)
     result: dict[str, Any] = {
         "applicationId": application_id,
         "projectId": project_id,
@@ -860,13 +979,15 @@ def create_api_application(client: ZitadelClient, arguments: Mapping[str, Any]) 
         "verified": verified,
         "verification": verification,
     }
-    if isinstance(client_secret, str) and client_secret:
-        result["clientSecret"] = client_secret
+    if delivery is not None:
+        result.update(delivery)
         result["secretIsShownOnce"] = True
+        result["secretReturnedInResponse"] = False
         result["handling"] = (
-            "The client secret is returned once by ZITADEL. Store it now; it cannot be "
-            "retrieved again (it can be rotated with zitadel_generate_application_secret). "
-            "It is redacted from the server audit log."
+            "The client secret was written to secretFile by this server and is NOT included "
+            "in this response. Store it now; it cannot be retrieved again (it can be rotated "
+            "with zitadel_generate_application_secret). It is never written to the server "
+            "audit log."
         )
     return ToolResult(result)
 
@@ -891,19 +1012,49 @@ def generate_application_secret(client: ZitadelClient, arguments: Mapping[str, A
     secret = payload.get("clientSecret")
     if not isinstance(secret, str) or not secret:
         raise OperationError("instance returned no client secret; the previous one may still be active")
+    try:
+        delivery = _deliver_secret(
+            client._settings,
+            label=f"application-secret-{application_id}",
+            value=secret,
+        )
+    except SecretDeliveryError as exc:
+        raise SecretDeliveryError(
+            f"ZITADEL rotated the client secret for application {application_id}, but it "
+            f"could not be written to the secret sink ({exc}). The value was discarded; "
+            "the previous secret is already revoked. Call again once the sink is usable.",
+            effect_possible=exc.effect_possible,
+        ) from None
     return ToolResult(
         {
             "applicationId": application_id,
             "projectId": project_id,
-            "clientSecret": secret,
+            **delivery,
             "creationDate": payload.get("creationDate"),
             "secretIsShownOnce": True,
+            "secretReturnedInResponse": False,
             "previousSecretRevoked": True,
             "handling": (
-                "The new secret replaces the old one. Store it now; it cannot be retrieved "
-                "again. It is redacted from the server audit log."
+                "The new secret was written to secretFile by this server and is NOT included "
+                "in this response. It replaces the old one, which no longer works. It cannot "
+                "be retrieved again; it is never written to the server audit log."
             ),
         }
+    )
+
+
+def _unexpected_readback_failure(exc: BaseException) -> tuple[bool, str]:
+    """A read-back raised something the provider-error branch does not expect.
+
+    The create and (with ``BASIC``) the secret delivery are already done, so the
+    caller must get a result that says the application exists and the secret is
+    where it was delivered — not an error that invites a retry creating a second
+    application. No exception text is reproduced: it may carry provider output.
+    """
+    return (
+        False,
+        f"read-back failed unexpectedly ({type(exc).__name__}); the application was "
+        "created and any client secret was delivered to the secret sink",
     )
 
 
@@ -1121,18 +1272,49 @@ def list_capabilities(client: ZitadelClient, arguments: Mapping[str, Any]) -> To
     """What this server implements, and what it deliberately does not.
 
     Built from the live registry so the answer cannot drift from the tools that
-    are actually advertised.
+    actually exist. The active ``GateConfig`` arrives out-of-band in
+    ``arguments["__server_context"]`` (the server's own dispatch puts it there,
+    and strips it from what it passes on), so the report describes the server
+    that is running rather than the process environment at call time.
     """
-    from .gate import DENIED_OPERATIONS, IRREVERSIBLE_OPERATIONS, load_gate
+    from .gate import DENIED_OPERATIONS, IRREVERSIBLE_OPERATIONS
 
-    gate = load_gate()
+    arguments = arguments or {}
+    context = arguments.get("__server_context") or {}
+    gate = context.get("gate") or load_gate()
+    sink = client._settings.secret_sink
+    secret_sink = sink is not None
+    policy_text = {
+        "signed": "each write needs a token signed outside this server",
+        "agent": (
+            "agent-directed: writes execute on the first call; the calling agent decides "
+            "whether to plan first with dry_run"
+        ),
+        "none": "read-only: no writes are served",
+    }[gate.approval]
     return ToolResult(
         {
             "instance": client._settings.api_origin,
             "mode": gate.mode,
             "approvalMechanism": gate.approval,
+            "approvalPolicy": policy_text,
             "reads": sorted(op.name for op in REGISTRY if op.effect == "read"),
             "writes": sorted(op.name for op in REGISTRY if op.effect == "write"),
+            "writesAdvertised": gate.serves_writes,
+            "disabledTools": disabled_tool_reasons(gate, secret_sink=secret_sink),
+            "secretSink": (
+                {"configured": True, "directory": sink.describe()}
+                if sink is not None
+                else {
+                    "configured": False,
+                    "note": (
+                        "Secret-returning tools are disabled: without a sink their provider-created "
+                        "plaintext would have to enter the MCP response. Set "
+                        "ZITADEL_MCP_SECRET_SINK_DIR to enable them."
+                    ),
+                }
+            ),
+            "secretReturningWrites": sorted(SECRET_RETURNING_OPERATIONS),
             "m2mProvisioning": [
                 "zitadel_create_machine_user",
                 "zitadel_add_machine_secret",
@@ -1141,7 +1323,6 @@ def list_capabilities(client: ZitadelClient, arguments: Mapping[str, Any]) -> To
                 "zitadel_create_authorization",
             ],
             "irreversibleWrites": sorted(IRREVERSIBLE_OPERATIONS),
-            "writesAdvertised": gate.serves_writes,
             "implementedDeletes": ["zitadel_delete_user"],
             "notImplemented": {
                 "deletes": sorted(DENIED_OPERATIONS),
@@ -1316,10 +1497,12 @@ REGISTRY: tuple[Operation, ...] = (
         "zitadel_add_machine_secret",
         "write",
         "Generate a client secret for a service account (shown once).",
-        "Calls AddSecret and returns the generated client secret ONE TIME. ZITADEL cannot show "
-        "it again; store it immediately. If the service account already has a client secret, "
-        "it is REPLACED and stops working (AddSecretRequest has no discard switch). Refused for "
-        "human users. The secret is redacted from the audit log.",
+        "Calls AddSecret and writes the generated client secret ONE TIME to the server's "
+        "configured secret sink; the response contains the file path and a fingerprint, never "
+        "the value. ZITADEL cannot show it again. If the service account already has a client "
+        "secret, it is REPLACED and stops working (AddSecretRequest has no discard switch). "
+        "Refused for human users. Available only when the deployment configures "
+        "ZITADEL_MCP_SECRET_SINK_DIR.",
         ["user_id"],
         ["user_id"],
         add_machine_secret,
@@ -1336,7 +1519,9 @@ REGISTRY: tuple[Operation, ...] = (
         "write",
         "Create an API application (OAuth2 client) in a project.",
         "Creates an API-type application. With API_AUTH_METHOD_TYPE_BASIC the client secret is "
-        "returned once; with API_AUTH_METHOD_TYPE_PRIVATE_KEY_JWT only the client ID is returned.",
+        "written once to the server's secret sink (the response names the file, not the value); "
+        "with API_AUTH_METHOD_TYPE_PRIVATE_KEY_JWT only the client ID is issued. Available only "
+        "when the deployment configures ZITADEL_MCP_SECRET_SINK_DIR.",
         ["project_id", "name", "auth_method_type"],
         ["project_id", "name"],
         create_api_application,
@@ -1347,8 +1532,9 @@ REGISTRY: tuple[Operation, ...] = (
         "write",
         "Rotate an application's client secret (shown once, old one revoked).",
         "Generates a new client secret for an API/OIDC application and invalidates the previous "
-        "one. Use this for rotation; the new secret is returned once and redacted from the audit "
-        "log.",
+        "one. The new secret is written once to the server's secret sink (the response names the "
+        "file, not the value). Available only when the deployment configures "
+        "ZITADEL_MCP_SECRET_SINK_DIR.",
         ["application_id", "project_id"],
         ["application_id", "project_id"],
         generate_application_secret,

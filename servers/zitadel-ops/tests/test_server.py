@@ -6,6 +6,7 @@ send", "what did it refuse to send", and "what does the model see".
 
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from dataclasses import replace
@@ -18,6 +19,7 @@ from zitadel_ops.approval import ApprovalVerifier, canonical_digest, new_nonce
 from zitadel_ops.approval_store import ApprovalReplayStore
 from zitadel_ops.gate import load_gate
 from zitadel_ops.server import AuditSink, build_server
+from zitadel_ops.secret_sink import SecretSink
 from zitadel_ops.settings import ZitadelSettings, build_key_material
 
 from fake_zitadel import make_key_pair
@@ -140,12 +142,15 @@ class FakeClient:
 def _settings(tmp_path: Path) -> ZitadelSettings:
     private_pem, _ = make_key_pair(2048)
     material = build_key_material(user_id=SERVICE_USER, key_id="42", pem=private_pem)
+    sink_dir = tmp_path / "secrets"
+    sink_dir.mkdir(mode=0o700, exist_ok=True, parents=True)
     return ZitadelSettings(
         base_url=ORIGIN,
         user_id=SERVICE_USER,
         private_key_file=str(tmp_path / "k"),
         key_id="42",
         key=material,
+        secret_sink=SecretSink.load(str(sink_dir)),
     )
 
 
@@ -194,6 +199,9 @@ def make_server(
 ):
     client = fake or FakeClient()
     settings = _settings(tmp_path)
+    # The real client is constructed from the server's settings; make the fake
+    # carry the same object so handler-side settings (the secret sink) match.
+    client._settings = settings
     if mode == "apply":
         verifier, private = _verifier(tmp_path)
         gate = load_gate({"ZITADEL_MCP_MODE": "apply"})
@@ -563,15 +571,18 @@ async def test_machine_user_secret_and_authorization_flow(tmp_path):
     approval = approve(private, "zitadel_add_machine_secret", secret_args)
     secret, is_error = await call(server, "zitadel_add_machine_secret", {**secret_args, "approval": approval})
     assert is_error is False, secret
-    assert secret["clientSecret"] == fake.secret
-    assert secret["secretIsShownOnce"] is True
+    assert "clientSecret" not in secret
+    assert secret["secretReturnedInResponse"] is False
+    assert Path(secret["secretFile"]).read_text() == fake.secret
+    assert secret["secretSha256Prefix"] == hashlib.sha256(fake.secret.encode()).hexdigest()[:16]
 
     app_args = {"project_id": "300000000000000001", "name": "ci-client"}
     approval = approve(private, "zitadel_create_api_application", app_args)
     app, is_error = await call(server, "zitadel_create_api_application", {**app_args, "approval": approval})
     assert is_error is False, app
     assert app["applicationId"] == "500000000000000001"
-    assert app["clientSecret"] == "app-secret-xyz"
+    assert "clientSecret" not in app
+    assert Path(app["secretFile"]).read_text() == "app-secret-xyz"
     assert app["verified"] is True
 
     grant_args = {
@@ -603,7 +614,8 @@ async def test_machine_secret_is_never_written_to_the_audit_log(tmp_path):
     assert is_error is False
     text = audit.read_text()
     assert fake.secret not in text
-    assert payload["clientSecret"] == fake.secret
+    assert "clientSecret" not in payload
+    assert Path(payload["secretFile"]).read_text() == fake.secret
     line = json.loads(text.splitlines()[0])
     assert line["resultNote"] == "response contained a secret; value not logged"
 

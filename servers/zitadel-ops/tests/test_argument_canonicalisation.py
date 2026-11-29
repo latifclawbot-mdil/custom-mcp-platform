@@ -35,6 +35,7 @@ from zitadel_ops.arguments import LIST_FIELDS, ArgumentError, normalize
 from zitadel_ops.gate import load_gate
 from zitadel_ops.operations import REGISTRY, OperationError, _role_keys, normalize_arguments
 from zitadel_ops.server import AuditSink, build_server
+from zitadel_ops.secret_sink import SecretSink
 from zitadel_ops.settings import ZitadelSettings, build_key_material
 
 from fake_zitadel import make_key_pair
@@ -67,7 +68,13 @@ class RecordingClient:
         return self.payload if isinstance(self.payload, dict) else {}
 
 
-def _settings() -> ZitadelSettings:
+def _sink(tmp_path: Path) -> Path:
+    directory = tmp_path / "secrets"
+    directory.mkdir(mode=0o700, exist_ok=True, parents=True)
+    return directory
+
+
+def _settings(sink_dir: Path | None = None) -> ZitadelSettings:
     private_pem, _ = make_key_pair(2048)
     return ZitadelSettings(
         base_url=ORIGIN,
@@ -75,6 +82,9 @@ def _settings() -> ZitadelSettings:
         private_key_file="/dev/null",
         key_id="42",
         key=build_key_material(user_id=SERVICE_USER, key_id="42", pem=private_pem),
+        # The secret-returning tools are advertised only with a sink; these
+        # suites reason about the full write set.
+        secret_sink=SecretSink.load(str(sink_dir)) if sink_dir else None,
     )
 
 
@@ -127,8 +137,10 @@ def _approve_canonical(private: Path, operation: str, arguments: dict, **kwargs)
 def _server(tmp_path: Path, *, audit: Path | None = None):
     verifier, private = _verifier(tmp_path)
     client = RecordingClient()
+    settings = _settings(_sink(tmp_path))
+    client._settings = settings
     server = build_server(
-        settings=_settings(),
+        settings=settings,
         gate=load_gate({"ZITADEL_MCP_MODE": "apply"}),
         verifier=verifier,
         replay_store=ApprovalReplayStore(tmp_path / "replay"),

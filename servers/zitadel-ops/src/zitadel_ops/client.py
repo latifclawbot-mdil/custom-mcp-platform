@@ -126,7 +126,14 @@ def _checked_path(path: str, *, operation: str) -> str:
 
 
 class ZitadelAPIError(RuntimeError):
-    """A non-2xx response. Carries status and code; message is sanitized."""
+    """A non-2xx response. Carries status and code; message is sanitized.
+
+    ``message`` (``str(exc)``) embeds the provider's body for operations whose
+    responses carry no credential. For the secret-returning operations the
+    server never renders it, because a provider body is free text that could
+    echo a just-issued secret; it shows a fixed sentence instead and passes
+    ``status`` and :func:`zitadel_ops.operations.safe_error_code` as fields.
+    """
 
     def __init__(self, status: int, *, operation: str, code: str | None, message: str = ""):
         text = f"{operation} failed with HTTP {status}"

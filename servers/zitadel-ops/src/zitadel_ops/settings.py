@@ -33,6 +33,8 @@ import urllib.parse
 from dataclasses import dataclass, field
 from typing import Mapping
 
+from .secret_sink import ENV_SECRET_SINK_DIR, SecretSink, SecretSinkError
+
 __all__ = [
     "AUTH_CLIENT_CREDENTIALS",
     "AUTH_PRIVATE_KEY_JWT",
@@ -166,6 +168,9 @@ class ZitadelSettings:
     #: Populated by :func:`load_settings` for ``private_key_jwt`` only;
     #: ``None`` in tests that only need the URL/audience.
     key: KeyMaterial | None = field(default=None, repr=False)
+    #: Where provider-created secrets are delivered instead of being returned.
+    #: ``None`` means the secret-returning tools are not advertised at all.
+    secret_sink: SecretSink | None = field(default=None, repr=False)
 
     def __repr__(self) -> str:  # pragma: no cover - trivial
         if self.client_credentials is not None:
@@ -579,6 +584,14 @@ def load_settings(env: Mapping[str, str] | None = None) -> ZitadelSettings:
     if ca_bundle is not None and not os.path.isfile(ca_bundle):
         raise SettingsError(f"{ENV_CA_BUNDLE} points at {ca_bundle!r}, which is not a file")
 
+    sink_path = (source.get(ENV_SECRET_SINK_DIR) or "").strip()
+    secret_sink: SecretSink | None = None
+    if sink_path:
+        try:
+            secret_sink = SecretSink.load(sink_path)
+        except SecretSinkError as exc:
+            raise SettingsError(f"{ENV_SECRET_SINK_DIR}: {exc}") from exc
+
     if (source.get(ENV_PROJECT_ID) or "").strip():
         raise SettingsError(
             f"{ENV_PROJECT_ID} is no longer supported: a project id is not a JWT assertion "
@@ -624,4 +637,5 @@ def load_settings(env: Mapping[str, str] | None = None) -> ZitadelSettings:
         client_credentials=credentials,
         user_agent=user_agent,
         key=key,
+        secret_sink=secret_sink,
     )

@@ -10,26 +10,41 @@ Reads (10): `zitadel_whoami`, `zitadel_health`, `zitadel_list_capabilities`,
 `zitadel_list_applications`, `zitadel_list_organizations`,
 `zitadel_get_default_organization`, `zitadel_list_projects`.
 
-Writes (10, every one approval-gated):
+Writes (10; every one is gated by the deployment's write policy — a signed
+approval or, with the explicit `agent` opt-in, the calling agent's decision):
 
-| Operation | ZITADEL call | Notes |
-| --- | --- | --- |
-| `zitadel_create_human_user` | `POST /v2/users/new` (`human`) | sends `sendCode` or `isVerified`; never a password |
-| `zitadel_update_human_profile` | `PATCH /v2/users/{id}` | given/family/display name only |
-| `zitadel_deactivate_user` | `POST /v2/users/{id}/deactivate` | reads before and after |
-| `zitadel_reactivate_user` | `POST /v2/users/{id}/reactivate` | reads before and after |
-| `zitadel_delete_user` | `DELETE /v2/users/{id}` | irreversible; verified by read-back (see below) |
-| `zitadel_create_machine_user` | `POST /v2/users/new` (`machine`) | identity only; no credential |
-| `zitadel_add_machine_secret` | `POST /v2/users/{id}/secret` | returns the client secret **once**; machine users only |
-| `zitadel_create_api_application` | `zitadel.application.v2.ApplicationService/CreateApplication` (Connect) | API app only; client secret returned once with `BASIC` |
-| `zitadel_generate_application_secret` | `…/GenerateClientSecret` (Connect) | rotation; invalidates the previous secret |
-| `zitadel_create_authorization` | `zitadel.authorization.v2.AuthorizationService/CreateAuthorization` (Connect) | role assignment for a user/project |
+| Operation | ZITADEL call | Notes | Advertised |
+| --- | --- | --- | --- |
+| `zitadel_create_human_user` | `POST /v2/users/new` (`human`) | sends `sendCode` or `isVerified`; never a password | apply |
+| `zitadel_update_human_profile` | `PATCH /v2/users/{id}` | given/family/display name only | apply |
+| `zitadel_deactivate_user` | `POST /v2/users/{id}/deactivate` | reads before and after | apply |
+| `zitadel_reactivate_user` | `POST /v2/users/{id}/reactivate` | reads before and after | apply |
+| `zitadel_delete_user` | `DELETE /v2/users/{id}` | irreversible; verified by read-back (see below) | apply |
+| `zitadel_create_machine_user` | `POST /v2/users/new` (`machine`) | identity only; no credential | apply |
+| `zitadel_add_machine_secret` | `POST /v2/users/{id}/secret` | client secret written **once** to the secret sink; machine users only | apply **with a sink** |
+| `zitadel_create_api_application` | `zitadel.application.v2.ApplicationService/CreateApplication` (Connect) | API app only; client secret (with `BASIC`) written once to the sink | apply **with a sink** |
+| `zitadel_generate_application_secret` | `…/GenerateClientSecret` (Connect) | rotation; invalidates the previous secret; written to the sink | apply **with a sink** |
+| `zitadel_create_authorization` | `zitadel.authorization.v2.AuthorizationService/CreateAuthorization` (Connect) | role assignment for a user/project | apply |
+
+`create_api_application` writes the returned client secret to the sink **before**
+its read-back verification. The read-back is a second provider call that can
+fail in ways nobody enumerated; losing the only copy of a once-only credential to
+it would be unrecoverable, so a failed or unexpectedly raising read-back yields
+a normal result with `verified: false` and a `verification` line saying so —
+never an error that invites a retry creating a second application.
 
 The M2M provisioning flow is therefore: `create_machine_user` →
 `add_machine_secret` (or manage a key/PAT in the Console) → optional
 `create_api_application` for a client that authenticates to an API →
-`create_authorization` to grant the roles that client/user needs. Each step is a
-separate plan and a separate approval.
+`create_authorization` to grant the roles that client/user needs.
+
+**Why the three secret-returning tools disappear without a sink.** Their only
+possible success response is a credential ZITADEL issues once. There is no
+in-band place to put it that is not the MCP response, so with no
+`ZITADEL_MCP_SECRET_SINK_DIR` the honest state is "not offered": the tools are
+not advertised, `zitadel_list_capabilities` lists them in `disabledTools` with
+the reason and `secretSink.configured: false`, and a name call is refused as an
+unknown tool. Nothing is fabricated and nothing is written.
 
 ## Not implemented — no tool exists, and there is no generic passthrough
 
@@ -52,7 +67,11 @@ separate plan and a separate approval.
 - **Every delete other than `zitadel_delete_user`** (see `gate.DENIED_OPERATIONS`).
 
 `zitadel_list_capabilities` derives this list from the live registry, so the
-model's answer and this document cannot drift apart silently.
+model's answer and this document cannot drift apart silently. It also reports
+the active write policy (`approvalMechanism`, `approvalPolicy`), whether a secret
+sink is configured, and `disabledTools` — each implemented tool this deployment
+does not advertise, with the reason (read mode, or a secret-returning write with
+no sink).
 
 ## Endpoint correctness (verified against the target release)
 
@@ -111,20 +130,68 @@ allowlists routes: `/v2/…`, `/.well-known/…` and the three
 query string in the path. There is no `/admin/…` allowlist: no operation uses
 the Admin API, so the prefix was removed rather than left reachable.
 
-## Secrets in responses and logs
+## Secrets: written to a sink, never to a response
 
 `zitadel_add_machine_secret`, `zitadel_create_api_application` (with `BASIC`)
-and `zitadel_generate_application_secret` return a credential that ZITADEL will
-never show again. They are returned **only** in the tool response, flagged
-`secretIsShownOnce: true`, with a `handling` note. They are:
+and `zitadel_generate_application_secret` make ZITADEL issue a credential it
+will never show again. That value is **never** part of a tool result:
 
-- never written to the audit log (the audit line records
-  `resultNote: "response contained a secret; value not logged"`);
-- never logged: the server logs the operation and nonce prefix only;
-- redacted from the approval plan (`clientSecret`/`secret`/`password` show as
-  `<redacted>`) while still being **bound** by the approval digest.
+- it is written to a new file in `ZITADEL_MCP_SECRET_SINK_DIR` (`0600`,
+  `O_CREAT|O_EXCL|O_WRONLY|O_NOFOLLOW`, fsynced) and the result carries
+  `secretFile`, `secretBytes`, `secretSha256Prefix` and
+  `secretReturnedInResponse: false`;
+- with no sink configured those three tools are not advertised at all (see
+  above); there is no fallback that returns the value;
+- the value is not written to the audit log (the line records
+  `resultNote: "response contained a secret; value not logged"`), not logged,
+  not in a plan, and not in any error message;
+- if the sink write fails after ZITADEL issued the secret, the result is
+  `secret_delivery_failed` with `providerWriteMayHaveOccurred: true` (carried
+  through each operation's own error wrapper, not reset to the default): it says
+  the provider write happened, that delivery failed, and what must be rotated.
+  It does not claim success and does not retry by itself. Two cases are
+  distinguished truthfully:
+  - bytes may be on disk (`secretMayReachStorage: true`) — the write or fsync
+    failed after part of the buffer was accepted. The sink file name is removed,
+    but the value may have reached the storage device and cannot be confirmed
+    gone;
+  - no bytes were written (`secretMayReachStorage: false`) — the file could not
+    be created, or the first write failed. The provider secret still exists
+    (ZITADEL issued it), but nothing of it was written to the sink;
+- `_run`'s catch-all converts any unexpected handler failure into
+  `internal_error` without reproducing provider text, so a traceback cannot
+  carry the value either;
+- a **provider** error (`provider_error`) on one of the three secret-returning
+  operations never carries the response body. Scrubbing known credentials is
+  not enough: a secret issued moments earlier is by definition unknown to the
+  scrubber, and a provider error body can echo it (or the request). Those
+  operations therefore render a fixed sentence, keep `httpStatus` and a
+  bounded identifier-style `providerCode`, set `providerTextWithheld: true`, and
+  log only the status. Other operations select no secret and keep their
+  (sanitised) provider text.
 
-A caller that loses the response must rotate (`generate_application_secret`) or
+The sink is a filesystem location, not a secret manager: it is not encrypted at
+rest, the file is owned by the server's uid, and the operator must treat the
+directory (and the files in it) as sensitive. A consumer running as a different
+uid cannot read it.
+
+The directory is opened with `O_DIRECTORY|O_NOFOLLOW` and the type, mode and
+ownership are checked with `fstat` on that descriptor; the secret file is
+created relative to it with `dir_fd`. There is therefore no window in which a
+path is checked and a different path is written, and a directory swapped for a
+symlink after startup is refused. The platform must provide `O_DIRECTORY` and
+`dir_fd`; without them the sink refuses to load rather than fall back to a
+path-based open.
+
+`dry_run` must be a JSON boolean. A string `"true"`, `1`, an explicit `null`
+or any other value is refused (`invalid_request`, field `dry_run`) before
+validation, canonicalisation and any provider call, rather than being coerced or
+treated as absent — either reading would execute a write the caller asked to
+plan. Only an **absent** `dry_run` means "execute". The check runs in the
+`tools/call` middleware, which sees the raw JSON; the SDK otherwise fills an
+omitted parameter with `null`, erasing the difference.
+
+A caller that loses the file must rotate (`generate_application_secret`) or
 regenerate (`add_machine_secret`) — there is no read-back of a secret.
 
 `AddSecret` has no "keep any existing secret" option in the pinned protos
@@ -133,7 +200,33 @@ service account that already has a client secret **overwrites** it and the old
 one stops working. The plan therefore always carries that warning, and the
 result reports `replacedExistingSecret`.
 
-## Approval: what it proves and what it does not
+## Write policy: what each one proves and what it does not
+
+`ZITADEL_MCP_APPROVAL` must be set to a write policy for `apply`:
+`apply` + `none` is a startup error, and `apply` alone defaults to `signed`.
+
+### `agent` — the agent decides (explicit opt-in)
+
+What holds, and is tested (`tests/test_agent_mode.py`,
+`tests/test_server_http.py`):
+
+- an ordinary create executes on the **first** call, with no approval argument,
+  no approver key and no replay store;
+- `dry_run: true` returns the plan and sends nothing;
+- a supplied `approval` is refused (`not_applicable`), not ignored;
+- argument canonicalisation and validation still run first, so a malformed call
+  never reaches ZITADEL;
+- read-backs and verification rules (e.g. delete "verified") are unchanged;
+- every attempt is audited with `approvalPolicy: "agent"`;
+- `agent` with `mode=read`, or with a verifier configured, refuses to start.
+
+What it does **not** prove: anything about whether the write was a good idea.
+There is no server-side gate; a write the agent calls happens. The decision is
+delegated, deliberately, to the calling agent. The token identity of the caller
+is still one shared bearer at the HTTP transport; per-agent limits remain the
+gateway's job.
+
+### `signed` — an external approver signs the call
 
 What holds, and is tested:
 
@@ -206,16 +299,22 @@ What it does **not** prove:
   key is isolated from the agent's reach.
 - **Caller identity.** Every HTTP caller shares one bearer token. Per-tool
   permissions (which tool a gateway exposes to which caller) are the gateway's
-  job; the server treats every authenticated caller alike. Per-tool permissions
-  at the gateway (LiteLLM's per-agent MCP tool allow-list) are the intended place
-  to limit *which* tools a given agent can call. That limits exposure, not the
-  approval requirement: the approval is what decides *whether* a write executes.
+  job; the server treats every authenticated caller alike. In `signed` mode the
+  approval decides *whether* a write executes; in `agent` mode the gateway's
+  per-agent MCP tool allow-list is the only limit on *which* writes an agent can
+  perform.
 - **Durable store scope.** The replay store is single-use only if every replica
   and every restart sees the same directory. A container-local temp directory
   gives per-process protection again; `docs/deployment.md` makes the shared
   volume a deployment requirement, and the server logs the directory it used.
 - **`dry_run` is not required.** A caller holding a valid approval may submit it
   directly; the plan is a convenience and the approval's input, not server state.
+- **The replay store is a `signed`-mode mechanism.** `agent` mode does not use
+  approvals at all, so it has nothing to make single-use: calling the same write
+  twice calls ZITADEL twice. That is the semantics of an agent-directed policy.
+- **Both policies are exercised only against the fake.** No `agent`-mode write
+  was sent to a real instance by this repository; see "Testing and evidence
+  limits" below.
 
 ## Transport and credential posture
 
@@ -276,6 +375,19 @@ What it does **not** prove:
   answered 200. What that does *not* establish: any write path, the field-level
   request bodies of creates/updates, the approval flow, or token caching under a
   real expiry. Those remain verified only against the fake.
+- **The agent-directed policy and the secret sink are new and fake-tested only.**
+  `tests/test_agent_mode.py` (in-process, recording fake) and the two
+  `agent`-mode cases in `tests/test_server_http.py` (subprocess server, fake
+  HTTPS ZITADEL) establish: first-call execution, read-mode refusal, `dry_run`
+  plans and strict `dry_run` typing, `approval` rejection, audit records, that
+  a machine-user secret reaches only the sink file and never the MCP response,
+  the audit log or the server log, and that an `OSError` from the sink after the
+  provider issued a secret is reported truthfully (`secret_delivery_failed`,
+  `providerWriteMayHaveOccurred`, `secretMayReachStorage`) with no secret in any
+  surface. The sink's check/open race is covered by unit tests that swap the
+  directory for a symlink and that record the `O_DIRECTORY|O_NOFOLLOW` and
+  `dir_fd` calls. No write was sent to a real ZITADEL instance, no credential was
+  accessed, and no container was deployed with this branch.
 - The service-user identity was confirmed to work with a **numeric, opaque
   client id** (`200000000000000001`) that must not be confused with a user id;
   the tests pin that no user lookup is derived from it.

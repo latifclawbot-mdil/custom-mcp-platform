@@ -115,6 +115,8 @@ def write_key_file(upstream: FakeZitadel, directory: Path) -> Path:
 
 def server_env(upstream: FakeZitadel, workdir: Path, *, mode: str = "apply", public_key: Path | None = None, port: int, with_approver: bool = True, **overrides: str | None) -> dict[str, str]:
     key_file = write_key_file(upstream, workdir)
+    sink = workdir / "secrets"
+    sink.mkdir(mode=0o700, exist_ok=True)
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "PYTHONPATH": f"{SERVER_SRC}:{TRANSPORT_SRC}",
@@ -129,6 +131,9 @@ def server_env(upstream: FakeZitadel, workdir: Path, *, mode: str = "apply", pub
         "ZITADEL_MCP_MODE": mode,
         "ZITADEL_MCP_AUDIT_LOG": str(workdir / "audit.jsonl"),
         "ZITADEL_MCP_APPROVAL_STORE_DIR": str(workdir / "approval-replay"),
+        # Secret-returning tools are advertised only with a sink; every HTTP
+        # scenario except the explicit "no sink" one gets a private directory.
+        "ZITADEL_MCP_SECRET_SINK_DIR": overrides.get("ZITADEL_MCP_SECRET_SINK_DIR", str(sink)),
         "ZITADEL_MCP_LOG_LEVEL": "INFO",
         # The fake's certificate is self-signed: trust it, and only it. Set as
         # an explicit setting rather than SSL_CERT_FILE because the client
@@ -354,6 +359,88 @@ async def test_approved_write_executes_over_http_and_is_audited(upstream, workdi
     assert audit[0]["operation"] == "zitadel_create_human_user"
 
 
+async def test_agent_mode_creates_on_the_first_call_with_no_approver(upstream, workdir):
+    """The explicit opt-in: apply + approval=agent, no approver key, no store.
+
+    The write executes on the first call. This is the behaviour the user asked
+    for; the signed tests above still pass unchanged, which is what "retain
+    signed mode as an option" means in practice.
+    """
+    port = free_port()
+    env = server_env(
+        upstream, workdir, port=port, with_approver=False, ZITADEL_MCP_APPROVAL="agent"
+    )
+    assert "ZITADEL_MCP_APPROVER_ISSUER" not in env
+    assert "ZITADEL_MCP_APPROVER_PUBLIC_KEY_FILE" not in env
+    url = f"http://127.0.0.1:{port}/mcp"
+    from mcp.client.session import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+
+    with spawn_http(env, workdir, port) as (_, log_path):
+        async with client_for(upstream) as http_client:
+            async with streamable_http_client(url, http_client=http_client) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    tools = (await session.list_tools()).tools
+                    assert "zitadel_create_human_user" in {tool.name for tool in tools}
+
+                    args = {
+                        "email": "agent-http@example.test",
+                        "given_name": "Agent",
+                        "family_name": "Http",
+                        "organization_id": "100000000000000001",
+                    }
+                    created = await session.call_tool("zitadel_create_human_user", args)
+                    assert created.is_error is False, created
+                    assert created.structured_content["userId"] in upstream.state.users
+
+        log = log_path.read_text(errors="replace")
+        assert "agent-directed writes are enabled" in log
+
+    creates = upstream.requests(method="POST", path_prefix="/v2/users/new")
+    assert [json.loads(r["body"])["human"]["email"]["email"] for r in creates].count(
+        "agent-http@example.test"
+    ) == 1
+    audit = [json.loads(line) for line in (workdir / "audit.jsonl").read_text().splitlines()]
+    agent_lines = [line for line in audit if line["operation"] == "zitadel_create_human_user"]
+    assert agent_lines[-1]["approvalPolicy"] == "agent"
+    assert agent_lines[-1]["approvalIssuer"] is None
+
+
+async def test_agent_mode_secret_never_reaches_the_http_response(upstream, workdir):
+    port = free_port()
+    env = server_env(
+        upstream, workdir, port=port, with_approver=False, ZITADEL_MCP_APPROVAL="agent"
+    )
+    url = f"http://127.0.0.1:{port}/mcp"
+    from mcp.client.session import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+
+    with spawn_http(env, workdir, port) as (_, log_path):
+        async with client_for(upstream) as http_client:
+            async with streamable_http_client(url, http_client=http_client) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    created = await session.call_tool(
+                        "zitadel_create_machine_user", {"name": "svc-agent-http"}
+                    )
+                    assert created.is_error is False, created
+                    user_id = created.structured_content["userId"]
+
+                    secret = await session.call_tool(
+                        "zitadel_add_machine_secret", {"user_id": user_id}
+                    )
+                    assert secret.is_error is False, secret
+                    assert "clientSecret" not in secret.structured_content
+                    value = Path(secret.structured_content["secretFile"]).read_text()
+                    assert value in upstream.state.secrets
+                    assert value not in secret.content[0].text
+                    assert value not in json.dumps(secret.structured_content)
+        log = log_path.read_text(errors="replace")
+        assert value not in log
+    assert value not in (workdir / "audit.jsonl").read_text()
+
+
 async def test_no_secret_appears_in_a_response(upstream, workdir):
     port = free_port()
     env = server_env(upstream, workdir, port=port)
@@ -406,7 +493,7 @@ async def test_http_endpoint_requires_its_own_bearer(upstream, workdir):
     "overrides, needle",
     [
         # apply + approval=none: refusal must name the reason, not just fail.
-        ({"with_approver": False, "ZITADEL_MCP_APPROVAL": "none"}, "no independent approval"),
+        ({"with_approver": False, "ZITADEL_MCP_APPROVAL": "none"}, "no stated policy"),
         # apply with no approver issuer configured at all.
         ({"with_approver": False}, "ZITADEL_MCP_APPROVER_ISSUER is required"),
         # plaintext instance URL
@@ -582,6 +669,210 @@ async def test_two_concurrent_calls_with_one_approval_execute_once(upstream, wor
 # -- secrets -----------------------------------------------------------------
 
 
+# -- review blockers: dry_run null, effect propagation, provider text ---------
+
+
+async def test_explicit_dry_run_null_is_refused_over_real_http(upstream, workdir):
+    """``dry_run: null`` must not execute. Absent must still execute.
+
+    A JSON ``null`` is a value the caller sent: treating it as "absent" would
+    run the write they meant to plan. Over the real streamable-HTTP stack, the
+    SDK validates every declared parameter and would fill an omitted one with
+    ``None``, so this exercises the middleware marker end to end.
+    """
+    port = free_port()
+    env = server_env(upstream, workdir, port=port, ZITADEL_MCP_APPROVAL="agent", with_approver=False)
+    url = f"http://127.0.0.1:{port}/mcp"
+    from mcp.client.session import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+
+    base = {
+        "email": "null-plan@example.test",
+        "given_name": "N",
+        "family_name": "P",
+        "organization_id": "100000000000000001",
+    }
+    before = len(upstream.requests(method="POST", path_prefix="/v2/users/new"))
+    (workdir / "absent").mkdir(mode=0o700, exist_ok=True)
+    with spawn_http(env, workdir, port):
+        async with client_for(upstream) as http_client:
+            async with streamable_http_client(url, http_client=http_client) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+
+                    null_call = await session.call_tool(
+                        "zitadel_create_human_user", {**base, "dry_run": None}
+                    )
+                    assert null_call.is_error is True, null_call
+                    error = null_call.structured_content["error"]
+                    assert error["code"] == "invalid_request"
+                    assert error["field"] == "dry_run"
+                    assert "null" in error["message"]
+
+                    string_call = await session.call_tool(
+                        "zitadel_create_human_user", {**base, "dry_run": "true"}
+                    )
+                    assert string_call.is_error is True
+                    assert string_call.structured_content["error"]["field"] == "dry_run"
+
+    after_refusals = upstream.requests(method="POST", path_prefix="/v2/users/new")
+    assert len(after_refusals) == before, "a malformed dry_run must never reach ZITADEL"
+
+    # Absent means execute — the documented default is unchanged.
+    port2 = free_port()
+    env2 = server_env(upstream, workdir / "absent", port=port2, ZITADEL_MCP_APPROVAL="agent", with_approver=False)
+    url2 = f"http://127.0.0.1:{port2}/mcp"
+    with spawn_http(env2, workdir / "absent", port2):
+        async with client_for(upstream) as http_client:
+            async with streamable_http_client(url2, http_client=http_client) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    created = await session.call_tool("zitadel_create_human_user", base)
+                    assert created.is_error is False, created
+                    assert created.structured_content["userId"]
+
+
+@pytest.mark.parametrize(
+    "operation, args, failure_key",
+    [
+        ("zitadel_add_machine_secret", {"user_id": "200000000000000010"}, "AddMachineSecret"),
+        (
+            "zitadel_create_api_application",
+            {"project_id": "300000000000000001", "name": "fault-app"},
+            "CreateApplication",
+        ),
+        (
+            "zitadel_generate_application_secret",
+            {"application_id": "500000000000000001", "project_id": "300000000000000001"},
+            "GenerateClientSecret",
+        ),
+    ],
+)
+async def test_provider_error_on_a_secret_operation_withholds_provider_text(
+    upstream, workdir, operation, args, failure_key
+):
+    """A provider body on a secret-returning call may carry the new secret.
+
+    The fake echoes a sentinel secret in the error body — the worst case, and
+    exactly what scrubbing "known" credentials cannot catch. Nothing of it may
+    reach the MCP response, the audit log or the server log; the status still
+    must, so the caller can react.
+    """
+    # The machine identity the fake has, so AddSecret reaches the injected failure.
+    args = {"user_id": "200000000000000001"} if failure_key == "AddMachineSecret" else args
+    sentinel = "LEAKED-SECRET-SENTINEL-0f9a2b7c"
+    upstream.state.connect_failures[failure_key] = (
+        500,
+        {"code": "internal", "message": f"failed after issuing clientSecret={sentinel}"},
+    )
+    try:
+        port = free_port()
+        env = server_env(upstream, workdir, port=port, ZITADEL_MCP_APPROVAL="agent", with_approver=False)
+        url = f"http://127.0.0.1:{port}/mcp"
+        from mcp.client.session import ClientSession
+        from mcp.client.streamable_http import streamable_http_client
+
+        with spawn_http(env, workdir, port) as (_, log_path):
+            async with client_for(upstream) as http_client:
+                async with streamable_http_client(url, http_client=http_client) as (read, write):
+                    async with ClientSession(read, write) as session:
+                        await session.initialize()
+                        result = await session.call_tool(operation, args)
+                        assert result.is_error is True, result
+                        error = result.structured_content["error"]
+                        assert error["code"] == "provider_error"
+                        assert error["httpStatus"] == 500
+                        assert error["denied"] is False
+                        assert error["providerTextWithheld"] is True
+                        assert error.get("providerCode") == "internal"
+                        assert sentinel not in result.content[0].text
+                        assert sentinel not in json.dumps(result.structured_content)
+            log = log_path.read_text(errors="replace")
+            assert sentinel not in log
+        assert sentinel not in (workdir / "audit.jsonl").read_text()
+    finally:
+        upstream.state.connect_failures.pop(failure_key, None)
+
+
+async def test_a_free_text_provider_code_is_dropped_too(upstream, workdir):
+    """The ``code`` field is provider data like any other; only identifiers survive."""
+    sentinel = "CODE-FIELD-SENTINEL-42f1"
+    upstream.state.connect_failures["GenerateClientSecret"] = (
+        400,
+        {"code": f"invalid clientSecret={sentinel}", "message": "ignored"},
+    )
+    try:
+        port = free_port()
+        env = server_env(upstream, workdir, port=port, ZITADEL_MCP_APPROVAL="agent", with_approver=False)
+        url = f"http://127.0.0.1:{port}/mcp"
+        from mcp.client.session import ClientSession
+        from mcp.client.streamable_http import streamable_http_client
+
+        with spawn_http(env, workdir, port):
+            async with client_for(upstream) as http_client:
+                async with streamable_http_client(url, http_client=http_client) as (read, write):
+                    async with ClientSession(read, write) as session:
+                        await session.initialize()
+                        result = await session.call_tool(
+                            "zitadel_generate_application_secret",
+                            {"application_id": "500000000000000001", "project_id": "300000000000000001"},
+                        )
+                        assert result.is_error is True
+                        error = result.structured_content["error"]
+                        assert error["httpStatus"] == 400
+                        assert error["providerCode"] is None
+                        assert sentinel not in json.dumps(result.structured_content)
+                        assert sentinel not in result.content[0].text
+    finally:
+        upstream.state.connect_failures.pop("GenerateClientSecret", None)
+
+
+async def test_sink_failure_after_rotation_is_reported_with_its_effect_flag(upstream, workdir):
+    """The rethrow that wraps a delivery failure must keep the sink's verdict.
+
+    ZITADEL rotates the secret (the old one is now dead) and the sink refuses
+    the write because its directory is no longer private. The tool must report
+    ``secret_delivery_failed`` and carry the sink's ``secretMayReachStorage``
+    through the operation's own rethrow, not drop it to the default ``False``.
+    """
+    port = free_port()
+    env = server_env(upstream, workdir, port=port, ZITADEL_MCP_APPROVAL="agent", with_approver=False)
+    url = f"http://127.0.0.1:{port}/mcp"
+    from mcp.client.session import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+
+    sink = workdir / "secrets"
+    with spawn_http(env, workdir, port):
+        async with client_for(upstream) as http_client:
+            async with streamable_http_client(url, http_client=http_client) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    created = await session.call_tool(
+                        "zitadel_create_api_application",
+                        {"project_id": "300000000000000001", "name": "rotate-me"},
+                    )
+                    assert created.is_error is False, created
+                    application_id = created.structured_content["applicationId"]
+                    # Rotate once successfully so the operation is proven live.
+                    ok = await session.call_tool(
+                        "zitadel_generate_application_secret",
+                        {"application_id": application_id, "project_id": "300000000000000001"},
+                    )
+                    assert ok.is_error is False, ok
+                    sink.chmod(0o755)
+                    refused = await session.call_tool(
+                        "zitadel_generate_application_secret",
+                        {"application_id": application_id, "project_id": "300000000000000001"},
+                    )
+                    sink.chmod(0o700)
+                    assert refused.is_error is True, refused
+                    error = refused.structured_content["error"]
+                    assert error["code"] == "secret_delivery_failed"
+                    assert error["providerWriteMayHaveOccurred"] is True
+                    # The sink refused before any byte was written.
+                    assert error["secretMayReachStorage"] is False
+
+
 async def test_generated_client_secrets_never_reach_the_log_or_audit(upstream, workdir):
     port = free_port()
     env = server_env(upstream, workdir, port=port)
@@ -605,20 +896,25 @@ async def test_generated_client_secrets_never_reach_the_log_or_audit(upstream, w
                     approval = sign_approval(private, "zitadel_add_machine_secret", secret_args, origin=upstream.origin)
                     secret = await session.call_tool("zitadel_add_machine_secret", {**secret_args, "approval": approval})
                     assert secret.is_error is False, secret
-                    value = secret.structured_content["clientSecret"]
+                    value = Path(secret.structured_content["secretFile"]).read_text()
+                    assert value in upstream.state.secrets
+                    assert "clientSecret" not in secret.structured_content
+                    assert value not in secret.content[0].text
 
                     app_args = {"project_id": "300000000000000001", "name": "svc-m2m-client"}
                     approval = sign_approval(private, "zitadel_create_api_application", app_args, origin=upstream.origin)
                     app = await session.call_tool("zitadel_create_api_application", {**app_args, "approval": approval})
                     assert app.is_error is False, app
-                    app_secret = app.structured_content["clientSecret"]
+                    app_secret = Path(app.structured_content["secretFile"]).read_text()
+                    assert app_secret in upstream.state.secrets
+                    assert "clientSecret" not in app.structured_content
+                    assert app_secret not in app.content[0].text
 
         log = log_path.read_text(errors="replace")
         audit = (workdir / "audit.jsonl").read_text()
         for surface in (log, audit):
             assert value not in surface
             assert app_secret not in surface
-        assert value in secret.content[0].text
         assert "secretIsShownOnce" in secret.structured_content
 
 

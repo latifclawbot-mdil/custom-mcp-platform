@@ -3,19 +3,24 @@
 Startup order, each step fail-closed and each exiting ``2`` with one
 secret-free line on stderr:
 
-1. Gate: ``ZITADEL_MCP_MODE`` must be ``read`` or ``apply``; ``apply`` requires
-   an independent approval source (the gate refuses ``approval=none`` and the
-   retired shared-HMAC scheme with ``apply``).
-2. Operation set: every implemented operation must be classified.
-3. ZITADEL settings: https-only origin; either a service user id and RSA key
+1. Gate: ``ZITADEL_MCP_MODE`` must be ``read`` or ``apply``. With ``apply``,
+   ``ZITADEL_MCP_APPROVAL`` selects the policy: ``signed`` (the default) needs an
+   independent approval source and refuses ``none``; ``agent`` serves writes on
+   the first call with no signature. The retired shared-HMAC scheme is refused
+   either way.
+2. ZITADEL settings: https-only origin; either a service user id and RSA key
    file for ``private_key_jwt``, or a protected client-id/secret file for
    ``client_credentials``. The method may be specified with
    ``ZITADEL_AUTH_METHOD`` or inferred from the configured credential file.
-4. Approval trust material: an approver issuer plus the approver's **public**
-   key. Writes need a durable replay store (``ZITADEL_MCP_APPROVAL_STORE_DIR``)
-   on storage shared by every replica; without it the server refuses to start
-   in ``apply`` mode rather than serve a write with process-local replay
-   protection. The store is probed (read, write, lock, fsync) at startup.
+   The optional secret sink is validated here (directory, ownership mode).
+3. Operation set: every tool this deployment advertises must be classified.
+   Secret-returning writes are advertised only when a sink is configured.
+4. With ``approval=signed``: an approver issuer plus the approver's **public**
+   key, and a durable replay store (``ZITADEL_MCP_APPROVAL_STORE_DIR``) on
+   storage shared by every replica; without it the server refuses to start
+   rather than serve a write with process-local replay protection. The store is
+   probed (read, write, lock, fsync) at startup. With ``approval=agent``
+   neither is consulted or required.
 5. This endpoint's own bearer token, then the bind address.
 
 The ZITADEL access token is fetched lazily on the first tool call, so
@@ -77,17 +82,21 @@ def main() -> None:
 
     try:
         gate = load_gate()
-        # The read-only server serves only reads: writes are advertised only
-        # in apply mode, so the full registry is not what this process serves.
-        assert_servable(mcp_tool_names(gate), gate)
         settings = load_settings()
-        verifier = load_approval_verifier() if gate.serves_writes else None
+        # The read-only server serves only reads, and a deployment without a
+        # secret sink does not serve the secret-returning writes; the advertised
+        # set is what this process can actually serve.
+        assert_servable(
+            mcp_tool_names(gate, secret_sink=settings.secret_sink is not None), gate
+        )
+        verifier = load_approval_verifier() if gate.requires_signed_approval else None
         replay_store = None
-        if gate.serves_writes:
+        if gate.requires_signed_approval:
             store_dir = approval_store_from_env()
             if not store_dir:
                 raise ReplayStoreError(
-                    "ZITADEL_MCP_APPROVAL_STORE_DIR is required in apply mode: approvals must be "
+                    "ZITADEL_MCP_APPROVAL_STORE_DIR is required with "
+                    "ZITADEL_MCP_APPROVAL=signed (the default with apply): approvals must be "
                     "single-use across restarts and replicas, which needs a store on shared, "
                     "persistent storage"
                 )
@@ -117,9 +126,14 @@ def main() -> None:
         replay_store=replay_store,
         audit=AuditSink(audit_path),
     )
+    if gate.agent_directed:
+        logger.warning(
+            "agent-directed writes are enabled (ZITADEL_MCP_APPROVAL=agent): writes execute "
+            "on the first call with no signature"
+        )
     logger.info(
         "serving %s on %s:%s%s (mode=%s, approval=%s, instance=%s, auth=%s, service_user=%s, "
-        "credential_fingerprint=%s, audit=%s, replay_store=%s)",
+        "credential_fingerprint=%s, audit=%s, replay_store=%s, secret_sink=%s)",
         SERVER_NAME,
         serve_config.host,
         serve_config.port,
@@ -132,6 +146,7 @@ def main() -> None:
         settings.actor,
         "on" if audit_path else "off",
         (replay_store.describe()["directory"] if replay_store else "none"),
+        settings.secret_sink.describe() if settings.secret_sink else "none",
     )
     serve(server, config, serve_config)
 
