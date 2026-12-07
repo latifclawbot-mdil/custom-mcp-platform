@@ -62,12 +62,13 @@ from .client import (
     sanitize,
     settings_secrets_for,
 )
+from .delivery import DeliveryConfigError, resolve_target
 from .gate import (
-    SECRET_RETURNING_OPERATIONS,
     GateConfig,
     GateConfigError,
     classify,
     mcp_tool_names,
+    returns_secret,
 )
 from .operations import (
     NO_PROVIDER_TEXT,
@@ -93,14 +94,17 @@ Read and write access to one self-hosted ZITADEL instance through its v2 APIs, u
 service-account key held by the server.
 
 Reads: whoami, health, users, a user's role grants, organizations, the default \
-organization, projects, and a project's applications with their client IDs.
+organization, projects, a project's roles, a project's applications with their client IDs, \
+and a service account's keys and personal access tokens (metadata only).
 
-Writes: human users (create, profile names, deactivate, reactivate, delete) and M2M \
-provisioning (create a service account, generate its client secret, create an API \
-application, rotate an application secret, grant roles on a project). Delete is \
-irreversible in ZITADEL and is the only delete this server offers. Not implemented: \
-project/application updates and deletions, machine keys and PATs, passwords, MFA, IdP \
-links, and instance settings.
+Writes: organizations (create, rename); users (create human, create service account, \
+deactivate, reactivate, delete, profile names); M2M credentials (a client secret, a key, \
+a personal access token, each written once to the server's secret destination); projects \
+(create, update settings) and project roles (add); API and OIDC application creation and \
+secret rotation; and role grants on a project. Deleting an organization, revoking a key or \
+PAT, project/application deletion or deactivation, project grants, project-role removal, \
+SAML applications, passwords, MFA, IdP links and instance settings are not implemented. \
+The only delete is a user delete, which is irreversible in ZITADEL.
 
 Approval depends on the deployment. When this server is configured with \
 approval=signed, every write needs a token signed OUTSIDE this server for the exact \
@@ -109,9 +113,11 @@ plan. When it is configured with approval=agent, writes execute on the first cal
 the calling agent decides whether to review a plan first with `dry_run`. \
 zitadel_list_capabilities reports which policy is active.
 
-Provider-created secrets (machine-user client secrets, application client secrets) are \
-written to a secret sink on the server and never appear in a tool response; those tools \
-are absent when no sink is configured.
+Provider-created secrets (machine-user client secrets, key documents, personal access \
+tokens, API or OIDC application client secrets) are written by the server to an \
+operator-configured destination file — a named destination \
+(ZITADEL_MCP_SECRET_DESTINATIONS) or the legacy sink (ZITADEL_MCP_SECRET_SINK_DIR) — and \
+never appear in a tool response; those tools are absent when neither is configured.
 
 Use zitadel_list_capabilities to see the complete implemented/not-implemented list.
 """
@@ -210,6 +216,133 @@ def _strict_dry_run(operation_name: str, supplied: Mapping[str, Any]) -> object:
     )
 
 
+#: Application-create auth methods that make ZITADEL issue no client secret. A
+#: plan must not show a delivery step for a call that writes nothing, and a
+#: handler must not demand a destination for one. An omitted ``auth_method_type``
+#: defaults to a secret-issuing method on both tools.
+_NO_SECRET_AUTH_METHODS: dict[str, frozenset[str]] = {
+    "zitadel_create_api_application": frozenset({"API_AUTH_METHOD_TYPE_PRIVATE_KEY_JWT"}),
+    "zitadel_create_oidc_application": frozenset(
+        {"OIDC_AUTH_METHOD_TYPE_NONE", "OIDC_AUTH_METHOD_TYPE_PRIVATE_KEY_JWT"}
+    ),
+}
+
+
+def _issues_secret(operation: Operation, arguments: Mapping[str, Any]) -> bool:
+    """True when this exact call is expected to return a one-shot secret.
+
+    :func:`zitadel_ops.gate.returns_secret` answers the per-operation question
+    (including the ``public_key`` variant of ``zitadel_create_machine_key``);
+    this adds the per-call application auth method, which decides whether
+    ZITADEL issues a ``clientSecret`` at all.
+    """
+    if not returns_secret(operation.name, arguments):
+        return False
+    no_secret = _NO_SECRET_AUTH_METHODS.get(operation.name)
+    if no_secret is not None and arguments.get("auth_method_type") in no_secret:
+        return False
+    return True
+
+
+#: ``writesAnything`` in a plan's ``delivery`` block means "executing this call,
+#: as given, would write a secret file". It is derived from the outcome of the
+#: same preflight the handler runs and from whether the provider would be asked
+#: — never from the mere existence of a resolvable target.
+def _delivery_preview(
+    operation: Operation, arguments: Mapping[str, Any], settings: ZitadelSettings
+) -> dict[str, Any]:
+    """What the delivery step would do, for a ``dry_run`` plan.
+
+    Resolves the destination and runs the same preflight the handler runs, so a
+    plan shows a destination that is missing, already occupied, or unsafe
+    *before* the agent executes. It never raises: a plan is information, and a
+    refusal is a fact to display, not a reason to fail the plan. The preview
+    reads an existing destination file to compare content but never renders it.
+
+    ``wouldWrite`` is the preflight's own answer. ``writesAnything`` answers the
+    narrower question a plan reader asks — *would executing this exact call
+    write a file?* — and is therefore ``False`` whenever execution would be
+    refused before the provider is asked (occupied destination without
+    ``replace``, an unsafe or unconfigured destination, a sink told to
+    ``replace``) and whenever the preflight says the write is a no-op (an
+    interrupted delivery whose completed file is already in place). It is
+    ``True`` only for a call that would reach the provider and store a value.
+    """
+    if not _issues_secret(operation, arguments):
+        return {
+            "applies": False,
+            "reason": (
+                "this call issues no provider-created secret, so no destination is "
+                "written"
+            ),
+            "writesAnything": False,
+        }
+    try:
+        target = resolve_target(settings, arguments.get("destination"))
+    except DeliveryConfigError as exc:
+        return {
+            "resolvable": False,
+            "code": exc.code,
+            "reason": str(exc),
+            "writesAnything": False,
+        }
+    try:
+        preview = target.preflight(replace=arguments.get("replace") is True)
+    except DeliveryConfigError as exc:
+        if exc.code == "destination_exists":
+            # Resolvable but occupied: the call would be refused before the
+            # provider is asked, exactly like the handler's preflight does.
+            return {
+                "resolvable": True,
+                **target.describe_preflight(),
+                "wouldWrite": False,
+                "writesAnything": False,
+                "existing": True,
+                "code": exc.code,
+                "reason": str(exc),
+                "note": (
+                    "the destination already holds a file and replace was not set; "
+                    "executing this call is refused before ZITADEL is asked, so no "
+                    "secret is issued and nothing is written"
+                ),
+            }
+        return {
+            "resolvable": True,
+            **target.describe_preflight(),
+            "wouldWrite": False,
+            "writesAnything": False,
+            "code": exc.code,
+            "reason": str(exc),
+        }
+    would_write = preview.get("wouldWrite") is True
+    interrupted = preview.get("interruptedDeliveryDetected") is True
+    if interrupted:
+        # An interrupted delivery is reported by the preflight as ``wouldWrite``
+        # because it clears the way for the write; what the call would actually
+        # *do* is complete as a no-op when the provider repeats the value
+        # already on disk, and be refused (no write) when it does not. Neither
+        # writes a file, so the plan says so.
+        would_write = False
+    return {
+        "resolvable": True,
+        **preview,
+        "wouldWrite": preview.get("wouldWrite") is True,
+        "writesAnything": would_write,
+        **(
+            {
+                "note": (
+                    "an interrupted delivery to this destination was detected: the file "
+                    "already holds what that delivery wrote. Executing this call sends the "
+                    "provider call, but writes nothing: the same value completes as an "
+                    "unchanged no-op, and a different value is refused without a write."
+                )
+            }
+            if interrupted
+            else {}
+        ),
+    }
+
+
 def plan_for(
     operation: Operation,
     arguments: Mapping[str, Any],
@@ -269,12 +402,14 @@ def plan_for(
         "howToApprove": how_to_approve,
         "note": note,
     }
-    if operation.name in SECRET_RETURNING_OPERATIONS:
+    if returns_secret(operation.name, arguments):
         plan["secretHandling"] = (
-            "This operation makes ZITADEL issue a secret. The value is written to the "
-            "server's secret sink (ZITADEL_MCP_SECRET_SINK_DIR) and is not returned in "
-            "the tool response."
+            "This operation makes ZITADEL issue a secret. The value is written by this "
+            "server to the resolved destination file (a named destination or the legacy "
+            "sink) and is not returned in the tool response. This server cannot confirm "
+            "that the destination's consumer has read it."
         )
+        plan["delivery"] = _delivery_preview(operation, arguments, settings)
     warnings = plan_warnings(operation, arguments)
     if operation.irreversible:
         warnings.insert(0, "This operation is irreversible in ZITADEL.")
@@ -587,22 +722,49 @@ def build_server(
         except AmbiguousWrite as exc:
             _audit_write(operation, supplied, "ambiguous", None, approval_claims, started)
             return _error("ambiguous", _scrub_credential_error(exc, settings))
+        except DeliveryConfigError as exc:
+            # Raised by the handler *before* any provider call: the destination was
+            # not resolved or not safe, so nothing was issued. This is a
+            # configuration refusal, not a lost credential — say so, and do not
+            # set the provider-effect flags.
+            _audit_write(operation, supplied, "delivery_not_configured", None, approval_claims, started)
+            return _error(
+                exc.code,
+                str(exc),
+                providerCallMade=False,
+                providerWriteMayHaveOccurred=False,
+                secretMayReachStorage=False,
+            )
         except SecretDeliveryError as exc:
-            # The provider write happened and the secret is gone. This is not a
-            # success and not a retryable failure of the same call: say exactly
-            # what exists and what must be rotated.
+            # The provider write happened. ``committed`` separates the two
+            # honest outcomes for the caller: the destination now holds the new
+            # secret (only durability is unconfirmed), or it may not (nothing
+            # provably reached the destination name). Neither is a success, and
+            # neither means "issue another credential": a re-issued secret
+            # replaces the one just written, so the caller must look at the
+            # destination first.
+            committed = bool(getattr(exc, "committed", False))
             _audit_write(operation, supplied, "secret_delivery_failed", None, approval_claims, started)
             return _error(
                 "secret_delivery_failed",
                 str(exc),
-                # True only when the sink could not confirm the bytes are gone
-                # (a failed fsync). The provider write happened either way.
-                secretMayReachStorage=bool(getattr(exc, "effect_possible", False)),
+                # True when the destination provably holds the new secret, or
+                # when an unexpected failure left the step unknown.
+                secretMayReachStorage=committed or bool(getattr(exc, "effect_possible", False)),
                 providerWriteMayHaveOccurred=True,
+                destinationHoldsSecret=committed,
+                durabilityUnconfirmed=committed,
+                nextStep=(
+                    "The destination file holds the new credential; no further credential "
+                    "is needed. Verify the file at the destination before relying on it."
+                    if committed
+                    else "Check the destination file before re-running this call: issuing "
+                    "another credential would replace whatever it holds."
+                ),
             )
         except ZitadelAPIError as exc:
             _audit_write(operation, supplied, "provider_error", exc.status, approval_claims, started)
-            if operation.name in SECRET_RETURNING_OPERATIONS:
+            if _issues_secret(operation, supplied):
                 # This operation may have just issued a secret, and the provider
                 # body is free text that could carry it (an echo of the request,
                 # a gateway error page). Do not publish it: no str(exc), no
@@ -691,14 +853,14 @@ def build_server(
                 **({"sensitiveArgs": sensitive} if sensitive else {}),
                 **(
                     {"resultNote": "response contained a secret; value not logged"}
-                    if operation.name in SECRET_RETURNING_OPERATIONS
+                    if _issues_secret(operation, supplied)
                     else {}
                 ),
                 "durationMs": int((clock() - started) * 1000),
             }
         )
 
-    advertised = set(mcp_tool_names(gate, secret_sink=settings.secret_sink is not None))
+    advertised = set(mcp_tool_names(gate, secret_sink=settings.delivers_secrets))
     tools = [_build_tool(registry[name], dispatch, gate) for name in sorted(advertised)]
 
     return MCPServer(
@@ -708,6 +870,31 @@ def build_server(
         tools=tools,
         middleware=[reject_undeclared(registry, advertised)],
     )
+
+
+def _denied_object_argument(operation: Operation, name: str, arguments: Mapping[str, Any]) -> CallToolResult | None:
+    """Refuse a JSON-object argument on a tool that has none — before validation.
+
+    The SDK would coerce ``{"name": "x"}`` (or a list) into the ``str``
+    annotation and accept the string representation; a client would then have
+    "created" a project called ``{'name': 'x'}``. Every list argument accepts a
+    comma-separated string as well, so a string is legitimate there and is left
+    to the shared canonicalisation. Only an object (or a list in a string slot)
+    is refused, and nothing is sent.
+    """
+    list_arguments = operation.list_arguments
+    for key, value in arguments.items():
+        if key in ("dry_run", "approval"):
+            continue
+        if isinstance(value, Mapping) or (isinstance(value, list) and key not in list_arguments):
+            return _error(
+                "invalid_request",
+                f"argument {key!r} must be a scalar, not a {type(value).__name__}. "
+                "Nothing was sent to ZITADEL.",
+                field=key,
+                operation=name,
+            )
+    return None
 
 
 def reject_undeclared(registry: Mapping[str, Operation], advertised: set[str]) -> Any:
@@ -732,6 +919,9 @@ def reject_undeclared(registry: Mapping[str, Operation], advertised: set[str]) -
             return _error("unknown_tool", f"unknown tool: {name!r}")
         arguments = params.get("arguments")
         if isinstance(arguments, dict):
+            denied = _denied_object_argument(registry[name], name, arguments)
+            if denied is not None:
+                return denied
             declared = set(registry[name].accepted) | {"dry_run", "approval"}
             unknown = sorted(set(arguments) - declared)
             if unknown:

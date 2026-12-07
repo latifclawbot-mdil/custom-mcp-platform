@@ -1048,3 +1048,130 @@ def test_a_client_credentials_deployment_refuses_to_start_with_a_readable_creden
     assert "group or others" in stderr
     assert CC_CLIENT_SECRET not in stderr
     assert not port_is_open(port)
+
+
+# -- organizations and machine credentials over the real transport ---------
+
+
+async def test_organizations_and_machine_credentials_over_http(upstream, workdir):
+    """The full path: real HTTP client, real JSON, fake ZITADEL, sink only.
+
+    Proves what the in-process tests cannot: the 201 from ``AddOrganization`` is
+    accepted, the request bodies survive ``httpx`` JSON encoding with the
+    declared field names, the base64 ``keyContent`` is decoded before delivery,
+    and no key document or PAT appears in the response, the log or the audit
+    file.
+    """
+    port = free_port()
+    env = server_env(
+        upstream, workdir, port=port, with_approver=False, ZITADEL_MCP_APPROVAL="agent"
+    )
+    url = f"http://127.0.0.1:{port}/mcp"
+    from mcp.client.session import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+
+    org_name = f"Expansion {time.time_ns()}"
+    renamed = org_name + " Renamed"
+    expires = "2099-01-01T00:00:00Z"
+
+    with spawn_http(env, workdir, port) as (_, log_path):
+        async with client_for(upstream) as http_client:
+            async with streamable_http_client(url, http_client=http_client) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+
+                    created = await session.call_tool("zitadel_create_organization", {"name": org_name})
+                    assert created.is_error is False, created
+                    org_id = created.structured_content["organizationId"]
+                    assert created.structured_content["verified"] is True
+                    assert created.structured_content["organization"]["name"] == org_name
+
+                    renamed_result = await session.call_tool(
+                        "zitadel_update_organization_name",
+                        {"organization_id": org_id, "name": renamed},
+                    )
+                    assert renamed_result.is_error is False, renamed_result
+                    assert renamed_result.structured_content["verified"] is True
+                    assert renamed_result.structured_content["name"] == renamed
+
+                    machine = await session.call_tool(
+                        "zitadel_create_machine_user", {"name": f"svc-expansion-{org_id}"}
+                    )
+                    assert machine.is_error is False, machine
+                    user_id = machine.structured_content["userId"]
+
+                    key = await session.call_tool(
+                        "zitadel_create_machine_key",
+                        {"user_id": user_id, "expiration_date": expires},
+                    )
+                    assert key.is_error is False, key
+                    key_payload = key.structured_content
+                    assert key_payload["keyId"] in upstream.state.keys
+                    assert key_payload["verified"] is True
+                    key_file = Path(key_payload["secretFile"])
+                    assert key_file.read_text() == upstream.state.issued_key_documents[-1]
+                    assert key_file.stat().st_mode & 0o077 == 0
+
+                    pat = await session.call_tool(
+                        "zitadel_create_personal_access_token",
+                        {"user_id": user_id, "expiration_date": expires},
+                    )
+                    assert pat.is_error is False, pat
+                    pat_payload = pat.structured_content
+                    assert pat_payload["tokenId"] in upstream.state.pats
+                    assert pat_payload["verified"] is True
+                    pat_file = Path(pat_payload["secretFile"])
+                    assert pat_file.read_text() == upstream.state.issued_pats[-1]
+
+                    keys = await session.call_tool("zitadel_list_machine_keys", {"user_id": user_id})
+                    assert keys.is_error is False, keys
+                    assert [k["keyId"] for k in keys.structured_content["keys"]] == [key_payload["keyId"]]
+
+                    tokens = await session.call_tool(
+                        "zitadel_list_personal_access_tokens", {"user_id": user_id}
+                    )
+                    assert tokens.is_error is False, tokens
+                    assert [t["tokenId"] for t in tokens.structured_content["personalAccessTokens"]] == [
+                        pat_payload["tokenId"]
+                    ]
+
+                    body = key.content[0].text + pat.content[0].text
+        log = log_path.read_text(errors="replace")
+
+    # What reached the fake, checked against the v4.20.5 request contracts.
+    org_creates = upstream.requests(method="POST", path_prefix="/v2/organizations")
+    create_body = next(
+        json.loads(r["body"]) for r in org_creates if json.loads(r["body"]).get("name") == org_name
+    )
+    assert create_body == {"name": org_name}
+    update_body = next(
+        json.loads(r["body"]) for r in org_creates if json.loads(r["body"]).get("name") == renamed
+    )
+    assert update_body == {"name": renamed}
+
+    key_request = next(
+        r for r in upstream.requests(method="POST") if r["path"].endswith(f"/v2/users/{user_id}/keys")
+    )
+    assert json.loads(key_request["body"]) == {"userId": user_id, "expirationDate": expires}
+    pat_request = next(
+        r for r in upstream.requests(method="POST") if r["path"].endswith(f"/v2/users/{user_id}/pats")
+    )
+    assert json.loads(pat_request["body"]) == {"userId": user_id, "expirationDate": expires}
+
+    # The listing requests carry the user scope in the body, not the path.
+    for search_path in ("/v2/users/keys/search", "/v2/users/pats/search"):
+        search = next(r for r in upstream.requests(method="POST") if r["path"] == search_path)
+        assert json.loads(search["body"])["filters"] == [{"userIdFilter": {"id": user_id}}]
+
+    # No credential value anywhere a caller or an operator can read it.
+    audit = (workdir / "audit.jsonl").read_text()
+    for secret in (upstream.state.issued_key_documents[-1], upstream.state.issued_pats[-1]):
+        assert secret not in body
+        assert secret not in log
+        assert secret not in audit
+        # The key document contains a PEM block; no line of it may appear.
+        for line in secret.splitlines():
+            if line and "PRIVATE KEY" not in line:
+                assert line not in body
+                assert line not in log
+    assert "response contained a secret; value not logged" in audit

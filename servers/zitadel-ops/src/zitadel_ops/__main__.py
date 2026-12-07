@@ -27,7 +27,7 @@ def main() -> None:
         gate = load_gate()
         settings = load_settings()
         assert_servable(
-            mcp_tool_names(gate, secret_sink=settings.secret_sink is not None), gate
+            mcp_tool_names(gate, secret_sink=settings.delivers_secrets), gate
         )
         verifier = load_approval_verifier() if gate.requires_signed_approval else None
         replay_store = None

@@ -30,6 +30,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from zitadel_ops.approval_store import ApprovalReplayStore
 from zitadel_ops.gate import GateConfigError, load_gate
+from zitadel_ops.secret_delivery import SecretDeliverySeam
 from zitadel_ops.secret_sink import SecretSink
 from zitadel_ops.server import AuditSink, build_server
 from zitadel_ops.settings import ZitadelSettings, build_key_material
@@ -39,7 +40,10 @@ from test_server import FakeClient, ORIGIN, SERVICE_USER, call, list_tools
 
 SECRET_TOOLS = {
     "zitadel_add_machine_secret",
+    "zitadel_create_machine_key",
+    "zitadel_create_personal_access_token",
     "zitadel_create_api_application",
+    "zitadel_create_oidc_application",
     "zitadel_generate_application_secret",
 }
 
@@ -52,10 +56,34 @@ def _fault_at(step: str, code: int = 28):
     return fault
 
 
-def _settings(tmp_path: Path, *, sink: bool = True) -> ZitadelSettings:
+def _settings(
+    tmp_path: Path,
+    *,
+    sink: bool = True,
+    destination: bool = False,
+    replace: bool = False,
+) -> ZitadelSettings:
+    """Settings with a legacy sink, a named destination, both, or neither.
+
+    ``destination=True`` declares one named destination (``app``); with
+    ``sink=False`` that is the only delivery mechanism, which is the shape a
+    consumer-facing deployment uses. ``replace=True`` pre-creates the
+    destination file so the no-replacement rule can be exercised.
+    """
     private_pem, _ = make_key_pair(2048)
     sink_dir = tmp_path / "secrets"
     sink_dir.mkdir(mode=0o700, exist_ok=True, parents=True)
+    seam = None
+    default = None
+    if destination:
+        dest_dir = tmp_path / "dest"
+        dest_dir.mkdir(mode=0o700, exist_ok=True)
+        target = dest_dir / "app-client.secret"
+        if replace:
+            target.write_text("an-earlier-credential")
+            target.chmod(0o600)
+        seam = SecretDeliverySeam.load(f"app={target}")
+        default = "app"
     return ZitadelSettings(
         base_url=ORIGIN,
         user_id=SERVICE_USER,
@@ -63,6 +91,8 @@ def _settings(tmp_path: Path, *, sink: bool = True) -> ZitadelSettings:
         key_id="42",
         key=build_key_material(user_id=SERVICE_USER, key_id="42", pem=private_pem),
         secret_sink=SecretSink.load(str(sink_dir)) if sink else None,
+        secret_destinations=seam,
+        secret_default_destination=default,
     )
 
 
@@ -72,9 +102,11 @@ def _agent_server(
     fake: FakeClient | None = None,
     audit: Path | None = None,
     sink: bool = True,
+    destination: bool = False,
+    replace: bool = False,
 ):
     client = fake or FakeClient()
-    settings = _settings(tmp_path, sink=sink)
+    settings = _settings(tmp_path, sink=sink, destination=destination, replace=replace)
     client._settings = settings
     server = build_server(
         settings=settings,
@@ -389,6 +421,21 @@ async def test_secret_tools_are_absent_without_a_sink(tmp_path):
     assert fake.calls == []
 
 
+async def test_capabilities_report_the_configured_destinations(tmp_path):
+    """A caller must be able to discover the names it may pass as ``destination``
+    without guessing, and must see that the server claims no consumer read."""
+    server, _, _ = _agent_server(tmp_path, sink=False, destination=True)
+    payload, is_error = await call(server, "zitadel_list_capabilities", {})
+    assert is_error is False, payload
+    delivery = payload["secretDelivery"]
+    assert delivery["deliveryMechanism"] == "named-file"
+    assert delivery["defaultDestination"] == "app"
+    assert [entry["name"] for entry in delivery["destinations"]] == ["app"]
+    assert delivery["destinations"][0]["path"].endswith("app-client.secret")
+    assert delivery["consumerAcknowledged"] is False
+    assert "secret_delivery_failed" not in json.dumps(delivery)
+
+
 async def test_capabilities_explain_the_disabled_secret_tools(tmp_path, monkeypatch):
     monkeypatch.setenv("ZITADEL_MCP_MODE", "apply")
     monkeypatch.setenv("ZITADEL_MCP_APPROVAL", "agent")
@@ -590,7 +637,7 @@ async def test_application_secret_is_delivered_before_the_readback_even_if_it_ra
         raise RuntimeError(f"upstream said: clientSecret={sentinel}")
 
     fake.connect = connect  # type: ignore[assignment]
-    server, _, _ = _agent_server(tmp_path, fake=fake)
+    server, _, _ = _agent_server(tmp_path, fake=fake, sink=False, destination=True)
     payload, is_error = await call(
         server, "zitadel_create_api_application",
         {"project_id": "300000000000000001", "name": "verified-later"},
@@ -599,7 +646,8 @@ async def test_application_secret_is_delivered_before_the_readback_even_if_it_ra
     assert payload["verified"] is False
     assert "unexpectedly" in payload["verification"]
     assert sentinel not in json.dumps(payload)
-    assert Path(payload["secretFile"]).read_text() == "app-secret-xyz"
+    assert payload["destination"] == "app"
+    assert (tmp_path / "dest" / "app-client.secret").read_text() == "app-secret-xyz"
 
 
 async def test_application_secret_survives_a_provider_error_in_the_readback(tmp_path):
@@ -615,20 +663,22 @@ async def test_application_secret_survives_a_provider_error_in_the_readback(tmp_
         raise ZitadelAPIError(503, operation="GetApplication", code="unavailable", message="try later")
 
     fake.connect = connect  # type: ignore[assignment]
-    server, _, _ = _agent_server(tmp_path, fake=fake)
+    server, _, _ = _agent_server(tmp_path, fake=fake, sink=False, destination=True)
     payload, is_error = await call(
         server, "zitadel_create_api_application",
         {"project_id": "300000000000000001", "name": "later"},
     )
     assert is_error is False, payload
     assert payload["verified"] is False
-    assert Path(payload["secretFile"]).read_text() == "app-secret-xyz"
+    assert (tmp_path / "dest" / "app-client.secret").read_text() == "app-secret-xyz"
     assert "clientSecret" not in payload
 
 
-async def test_application_secret_is_delivered_to_the_sink(tmp_path):
+async def test_application_secret_is_delivered_to_the_named_destination(tmp_path):
+    """The consumer's fixed path is written; no new sink file is created."""
     fake = FakeClient()
-    server, _, _ = _agent_server(tmp_path, fake=fake)
+    server, _, _ = _agent_server(tmp_path, fake=fake, sink=False, destination=True)
+    assert list((tmp_path / "secrets").iterdir()) == [], "the sink is not configured"
     payload, is_error = await call(
         server, "zitadel_create_api_application",
         {"project_id": "300000000000000001", "name": "agent-client"},
@@ -636,12 +686,51 @@ async def test_application_secret_is_delivered_to_the_sink(tmp_path):
     assert is_error is False, payload
     assert payload["applicationId"] == "500000000000000001"
     assert "clientSecret" not in payload
-    assert Path(payload["secretFile"]).read_text() == "app-secret-xyz"
+    target = tmp_path / "dest" / "app-client.secret"
+    assert target.read_text() == "app-secret-xyz"
+    assert target.stat().st_mode & 0o777 == 0o600
+    assert payload["destination"] == "app"
+    assert payload["destinationPath"] == str(target)
+    assert payload["outcome"] == "delivered"
+    assert payload["effect"] == "created"
+    assert payload["secretFile"] == str(target)
+    assert payload["consumerAcknowledged"] is False
+    assert not [p for p in (tmp_path / "dest").iterdir() if p.name.endswith(".tmp")]
 
     rotated, is_error = await call(
         server, "zitadel_generate_application_secret",
         {"application_id": "500000000000000001", "project_id": "300000000000000001"},
     )
+    assert is_error is True, rotated
+    # The destination now holds a credential, so replacing it is opt-in: ZITADEL
+    # must not have been asked to rotate before the caller decides.
+    assert rotated["error"]["code"] == "destination_exists"
+    assert rotated["error"]["providerCallMade"] is False
+    assert target.read_text() == "app-secret-xyz"
+
+    rotated, is_error = await call(
+        server, "zitadel_generate_application_secret",
+        {
+            "application_id": "500000000000000001",
+            "project_id": "300000000000000001",
+            "replace": True,
+        },
+    )
     assert is_error is False, rotated
     assert "clientSecret" not in rotated
-    assert Path(rotated["secretFile"]).read_text() == "app-secret-rotated"
+    assert rotated["replaced"] is True
+    assert target.read_text() == "app-secret-rotated"
+
+
+async def test_a_configured_default_destination_is_preferred_over_the_sink(tmp_path):
+    """With a sink *and* a named default, the resolved target is the destination."""
+    server, _, _ = _agent_server(tmp_path, sink=True, destination=True)
+    # A named default is configured, so the default wins over the sink.
+    payload, is_error = await call(
+        server, "zitadel_create_api_application",
+        {"project_id": "300000000000000001", "name": "both"},
+    )
+    assert is_error is False, payload
+    assert payload["destination"] == "app"
+    assert (tmp_path / "dest" / "app-client.secret").read_text() == "app-secret-xyz"
+    assert list((tmp_path / "secrets").iterdir()) == []

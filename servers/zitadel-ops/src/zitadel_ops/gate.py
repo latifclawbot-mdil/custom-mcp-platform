@@ -36,7 +36,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Iterable, Literal, Mapping
+from typing import Any, Iterable, Literal, Mapping
 
 __all__ = [
     "DENIED_OPERATIONS",
@@ -51,6 +51,7 @@ __all__ = [
     "disabled_tool_reasons",
     "load_gate",
     "mcp_tool_names",
+    "returns_secret",
 ]
 
 Mode = Literal["read", "apply"]
@@ -81,10 +82,14 @@ READ_OPERATIONS: frozenset[str] = frozenset(
         "zitadel_get_user",
         "zitadel_list_user_authorizations",
         "zitadel_list_applications",
+        # machine-user credentials (metadata only: never key material or a token)
+        "zitadel_list_machine_keys",
+        "zitadel_list_personal_access_tokens",
         # organizations / instance
         "zitadel_list_organizations",
         "zitadel_get_default_organization",
         "zitadel_list_projects",
+        "zitadel_list_project_roles",
     }
 )
 
@@ -92,9 +97,15 @@ READ_OPERATIONS: frozenset[str] = frozenset(
 #: requires independent human approval (see :mod:`zitadel_ops.approval`).
 WRITE_OPERATIONS: frozenset[str] = frozenset(
     {
+        # organizations: create and rename. Deactivate/activate/delete/domains
+        # remain absent by policy (see DENIED_OPERATIONS).
+        "zitadel_create_organization",
+        "zitadel_update_organization_name",
         "zitadel_create_human_user",
         "zitadel_create_machine_user",
         "zitadel_add_machine_secret",
+        "zitadel_create_machine_key",
+        "zitadel_create_personal_access_token",
         "zitadel_create_api_application",
         "zitadel_generate_application_secret",
         "zitadel_create_authorization",
@@ -102,6 +113,10 @@ WRITE_OPERATIONS: frozenset[str] = frozenset(
         "zitadel_reactivate_user",
         "zitadel_update_human_profile",
         "zitadel_delete_user",
+        "zitadel_create_project",
+        "zitadel_update_project",
+        "zitadel_add_project_role",
+        "zitadel_create_oidc_application",
     }
 )
 
@@ -109,13 +124,34 @@ WRITE_OPERATIONS: frozenset[str] = frozenset(
 #: They are advertised **only** when a secret sink is configured: their value
 #: must not enter an MCP response, a gateway, a model context or a log, and
 #: with nowhere else to put it the only honest answer is not to offer the tool.
+#:
+#: ``AddKey`` returns ``keyContent`` (a service-account JSON key document that
+#: contains an RSA private key) and ``AddPersonalAccessToken`` returns ``token``
+#: (a bearer credential). Both are one-shot exactly like a client secret, so
+#: they are in this set and follow the same sink-only delivery.
 SECRET_RETURNING_OPERATIONS: frozenset[str] = frozenset(
     {
         "zitadel_add_machine_secret",
+        "zitadel_create_machine_key",
+        "zitadel_create_personal_access_token",
         "zitadel_create_api_application",
         "zitadel_generate_application_secret",
+        "zitadel_create_oidc_application",
     }
 )
+
+#: Of :data:`SECRET_RETURNING_OPERATIONS`, ``zitadel_create_machine_key`` has a
+#: form that issues no secret: with a caller-supplied ``public_key`` ZITADEL keeps
+#: only the public half. :func:`returns_secret` answers the per-call question, so
+#: the plan and the audit line do not claim a credential was issued when none was.
+def returns_secret(operation: str, arguments: Mapping[str, Any]) -> bool:
+    """True when a successful call of this operation returns a one-shot secret."""
+    if operation not in SECRET_RETURNING_OPERATIONS:
+        return False
+    if operation == "zitadel_create_machine_key" and arguments.get("public_key") not in (None, ""):
+        return False
+    return True
+
 
 #: Writes whose reversal is not an operation this server offers (deletion is
 #: final in ZITADEL). The approval requirement for these is identical; the

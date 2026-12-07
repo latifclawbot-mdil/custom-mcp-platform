@@ -30,10 +30,13 @@ Reads (advertised in both modes):
 | `zitadel_list_users` | read | `POST /v2/users` with optional email / username / org / state filters |
 | `zitadel_get_user` | read | `GET /v2/users/{id}` |
 | `zitadel_list_user_authorizations` | read | `POST /zitadel.authorization.v2.AuthorizationService/ListAuthorizations` (Connect) |
-| `zitadel_list_applications` | read | `POST /zitadel.application.v2.ApplicationService/ListApplications` (Connect) |
+| `zitadel_list_applications` | read | `POST /zitadel.application.v2.ApplicationService/ListApplications` (Connect); `clientId` projected for API **and** OIDC applications, never a secret |
+| `zitadel_list_machine_keys` | read | `POST /v2/users/keys/search` (`ListKeys`) — key **metadata** only, never key material |
+| `zitadel_list_personal_access_tokens` | read | `POST /v2/users/pats/search` (`ListPersonalAccessTokens`) — token metadata only |
 | `zitadel_list_organizations` | read | `POST /v2/organizations/_search` |
 | `zitadel_get_default_organization` | read | `GET /v2/settings` (needs `policy.read`) |
 | `zitadel_list_projects` | read | `POST /zitadel.project.v2.ProjectService/ListProjects` (Connect) |
+| `zitadel_list_project_roles` | read | `POST /zitadel.project.v2.ProjectService/ListProjectRoles` (Connect) — optional `role_key` or `display_name` filter (oneof) |
 
 Writes (advertised only when `ZITADEL_MCP_MODE=apply`). Each is gated by the
 configured policy — a signed approval, or the calling agent's own decision in
@@ -46,18 +49,44 @@ configured policy — a signed approval, or the calling agent's own decision in
 | `zitadel_deactivate_user` | yes | `GET`, `POST /v2/users/{id}/deactivate`, `GET` | always in apply |
 | `zitadel_reactivate_user` | yes | `GET`, `POST /v2/users/{id}/reactivate`, `GET` | always in apply |
 | `zitadel_delete_user` | **no** | `GET`, `DELETE /v2/users/{id}`, `GET` (verified: 404 or `USER_STATE_DELETED`) | always in apply |
+| `zitadel_create_organization` | yes (delete not offered) | `POST /v2/organizations` (`AddOrganization`), read-back | always in apply |
+| `zitadel_update_organization_name` | yes | `POST /v2/organizations/{id}` (`UpdateOrganization`), read-back | always in apply |
 | `zitadel_create_machine_user` | yes | `POST /v2/users/new` (`machine`), read-back | always in apply |
-| `zitadel_add_machine_secret` | yes (rotate/remove) | `GET`, `POST /v2/users/{id}/secret` — secret written **once** to the secret sink | only with `ZITADEL_MCP_SECRET_SINK_DIR` |
-| `zitadel_create_api_application` | yes | `ApplicationService/CreateApplication` (Connect) — client secret (with `BASIC`) written once to the sink | only with a sink |
-| `zitadel_generate_application_secret` | yes (rotates) | `ApplicationService/GenerateClientSecret` (Connect) | only with a sink |
+| `zitadel_add_machine_secret` | yes (rotate/remove) | `GET`, `POST /v2/users/{id}/secret` — secret written **once** to a sink or named destination | with a sink or `ZITADEL_MCP_SECRET_DESTINATIONS` |
+| `zitadel_create_machine_key` | yes (revocation not offered) | `POST /v2/users/{id}/keys` (`AddKey`) — key document written **once**; none with `public_key` | with a sink or a destination (unless `public_key`) |
+| `zitadel_create_personal_access_token` | yes (revocation not offered) | `POST /v2/users/{id}/pats` (`AddPersonalAccessToken`) — token written **once** | with a sink or a destination |
+| `zitadel_create_api_application` | yes | `ApplicationService/CreateApplication` (Connect) — client secret (with `BASIC`) written once to a sink or named destination | with a sink or a destination |
+| `zitadel_generate_application_secret` | yes (rotates) | `ApplicationService/GenerateClientSecret` (Connect) — written to a sink or named destination | with a sink or a destination |
 | `zitadel_create_authorization` | yes | `AuthorizationService/CreateAuthorization` (Connect) | always in apply |
+| `zitadel_create_project` | yes (delete not offered) | `ProjectService/CreateProject`, then `GetProject` read-back | always in apply |
+| `zitadel_update_project` | yes | `ProjectService/UpdateProject` (only the settings supplied), `GetProject` read-back | always in apply |
+| `zitadel_add_project_role` | yes (remove not offered) | `ProjectService/AddProjectRole`, then `ListProjectRoles` read-back | always in apply |
+| `zitadel_create_oidc_application` | yes | `ApplicationService/CreateApplication` (`oidcConfiguration`) — client secret (with `BASIC`/`POST`) written once to a sink or named destination, then `GetApplication` read-back | with a sink or a destination |
 
-The M2M flow is `create_machine_user` → `add_machine_secret` → (optional)
-`create_api_application` → `create_authorization`. In `signed` mode each step is
-its own plan and its own approval; in `agent` mode each step executes when
-called. The three secret-returning tools need a sink — see
-[Secrets](#secrets) — because their response would otherwise be the only place
-the one-time credential could go.
+The M2M flow is `create_machine_user` → `add_machine_secret` (or
+`create_personal_access_token` / `create_machine_key`) → (optional)
+`create_api_application` → `create_authorization`. The web-client flow is
+`create_project` → `add_project_role` (once per role) → `create_oidc_application`
+→ `create_authorization` for the users or service accounts that need the roles.
+The organization flow is `create_organization` → (optionally)
+`update_organization_name`. In `signed` mode each step is its own plan and its own
+approval; in `agent` mode each step executes when called. The six
+secret-returning tools — `add_machine_secret`, `create_machine_key`,
+`create_personal_access_token`, `create_api_application`,
+`generate_application_secret` and `create_oidc_application` — need a sink or a
+named destination, see [Secrets](#secrets), because their response would
+otherwise be the only place the one-time credential could go. (An OIDC create with
+`auth_method_type` `OIDC_AUTH_METHOD_TYPE_NONE` or `_PRIVATE_KEY_JWT`, an API
+create with `_PRIVATE_KEY_JWT`, and a key create with `public_key` issue no
+secret — but the tool stays destination-gated because the other forms do.)
+
+`create_project` and `update_project` never send a field the caller did not
+supply, which is what makes `update_project` an update: in v4.20.5 every field
+of `UpdateProjectRequest` is `optional` and an omitted one means "unchanged".
+Both verify with a `GetProject` read-back and report `verified: false` with a
+`verification` line — never an error inviting a retry — when the read-back
+fails after the write succeeded. `add_project_role` has no id in its response, so
+its only evidence is a `ListProjectRoles` read-back filtered on the key.
 
 `zitadel_delete_user` is the only delete implemented, because it is the one the
 user permitted. Every other ZITADEL delete (organizations, domains, authorizations,
@@ -68,11 +97,12 @@ in `gate.DENIED_OPERATIONS` and has no tool. There is no generic request tool, s
 ## What it cannot do
 
 Enumerated in full in `zitadel_list_capabilities` and
-[`docs/limitations.md`](docs/limitations.md). In short: no project/grant writes,
-no application updates or deletions, no machine keys or PATs, no passwords, no
-email or phone changes, no MFA/IdP/passkey management, no instance settings
-writes, no audit-log or session reads. It is a narrow user/M2M operations
-server, not a ZITADEL admin console.
+[`docs/limitations.md`](docs/limitations.md). In short: no project/grant
+deletions or project-grant writes, no application updates or deletions, no
+key/PAT revocation, no organization deactivation or domain/metadata/settings
+writes, no passwords, no email or phone changes, no MFA/IdP/passkey management,
+no instance settings writes, no audit-log or session reads. It is a narrow
+user/M2M/web-client operations server, not a ZITADEL admin console.
 
 ## Authentication to ZITADEL
 
@@ -138,7 +168,9 @@ tool error.
 | `ZITADEL_MCP_APPROVER_ISSUER` | with `signed` | the approver identity this server trusts |
 | `ZITADEL_MCP_APPROVER_PUBLIC_KEY_FILE` | with `signed` | Ed25519 or RSA **public** key of the approver |
 | `ZITADEL_MCP_APPROVAL_STORE_DIR` | with `signed` | directory for durable single-use nonce records; shared by replicas, persistent |
-| `ZITADEL_MCP_SECRET_SINK_DIR` | for the 3 secret-returning tools | directory (exists, `0700`, not a symlink) that one-time provider secrets are written to; without it those tools are not advertised |
+| `ZITADEL_MCP_SECRET_SINK_DIR` | for the secret-returning tools | directory (exists, `0700`, not a symlink) that one-time provider secrets are written to; without it (and no destination) those tools are not advertised |
+| `ZITADEL_MCP_SECRET_DESTINATIONS` | optional | `name=/absolute/file`, comma/newline separated; each parent must exist, be `0700` and owned by the server uid. A tool names one with `destination`; replacing an existing file needs `replace: true`. See [`docs/secret-delivery.md`](docs/secret-delivery.md) |
+| `ZITADEL_MCP_SECRET_DEFAULT_DESTINATION` | optional | which named destination a call that omits `destination` uses (must be configured) |
 | `ZITADEL_MCP_APPROVER_SHARED_KEY_FILE` | **removed** | setting it is a startup error (a shared HMAC key lets the server sign what it verifies) |
 | `ZITADEL_MCP_APPROVAL_TTL_SECONDS` | no | maximum accepted approval lifetime, 30–3600 s, default 600 |
 | `ZITADEL_MCP_AUDIT_LOG` | recommended | JSON-lines audit file for write attempts |
@@ -225,31 +257,55 @@ error.
 
 ## Secrets
 
-Three tools make ZITADEL issue a credential that is shown once and never again:
-`zitadel_add_machine_secret`, `zitadel_create_api_application` (with `BASIC`)
-and `zitadel_generate_application_secret`. That value must not enter an MCP
+Six tools make ZITADEL issue a credential that is shown once and never again:
+`zitadel_add_machine_secret`, `zitadel_create_machine_key` (without a
+`public_key`), `zitadel_create_personal_access_token`,
+`zitadel_create_api_application` (with `BASIC`),
+`zitadel_generate_application_secret`, and `zitadel_create_oidc_application`
+(with `OIDC_AUTH_METHOD_TYPE_BASIC` or `_POST`). That value must not enter an MCP
 response — from there it reaches the gateway, the model's context, and every
 transcript that keeps either — so it never does:
 
 - with `ZITADEL_MCP_SECRET_SINK_DIR` set, the server writes the value to a new
   file there (mode `0600`, `O_EXCL`, `O_NOFOLLOW`, fsynced) and the tool result
   carries `secretFile`, `secretBytes` and `secretSha256Prefix` only;
-- with no sink configured, those three tools are **not advertised**;
+- with `ZITADEL_MCP_SECRET_DESTINATIONS` configured, the value is copied
+  atomically into the named destination file (same `secretFile`/fingerprint
+  result), not replaced unless the call sets `replace: true`, and the result
+  says `consumerAcknowledged: false` — the server never claims the consumer has
+  read it. Details and failure codes: [`docs/secret-delivery.md`](docs/secret-delivery.md);
+- with no sink and no destination configured, those tools are **not
+  advertised**;
   `zitadel_list_capabilities` lists them under `disabledTools` with the reason,
   and calling one by name is "unknown tool";
-- a `provider_error` on these three tools never includes the provider's body:
+- a `provider_error` on these tools never includes the provider's body:
   a secret issued moments earlier is not a known value, so no scrubber could
   remove it from an error page that happens to echo it. Status and a bounded
   `providerCode` survive; the text does not (`providerTextWithheld: true`);
 - the value never appears in a plan, an error message, the audit log or the
-  server log — including the `secret_delivery_failed` error path, where the
-  provider write happened but the sink could not store the value. That error
-  says so (`providerWriteMayHaveOccurred: true`) and reports whether a copy may
-  have reached the disk (`secretMayReachStorage`) instead of claiming nothing
-  happened;
-- the directory is opened with `O_DIRECTORY|O_NOFOLLOW`, checked with `fstat`
-  on that descriptor, and the file is created relative to it (`dir_fd`), so a
-  directory swapped after startup is refused;
+  server log — including the `secret_delivery_failed` error path. That error
+  says the provider write happened (`providerWriteMayHaveOccurred: true`) and
+  distinguishes the two honest outcomes: `destinationHoldsSecret: true` — the
+  file holds the new credential and only its durability is unconfirmed, so no
+  further credential is needed — or `false`, where the destination must be
+  inspected before re-issuing. Neither advises a blind retry or an extra
+  rotation;
+- a crash between the atomic put and the temp unlink loses nothing: the
+  destination holds the secret, and the stale temporary name is reaped at the
+  next start (or delivery) without following any link. An occupied destination
+  is otherwise refused **before** the provider is asked, and a destination
+  inside the legacy sink directory is a startup configuration error;
+- an unresolvable, unconfigured, occupied or unsafe destination is refused
+  **before** the provider is called (`providerCallMade: false`), so no credential
+  is issued and none is lost. A `dry_run` plan says which of those it is: its
+  `delivery` block carries `writesAnything: false` for a call whose execution
+  would be refused before ZITADEL is asked or complete as a no-op (an occupied
+  destination without `replace`, an interrupted delivery), and `true` only when
+  executing it would store a value;
+- the legacy sink directory is opened with `O_DIRECTORY|O_NOFOLLOW`, checked with
+  `fstat` on that descriptor, and the file is created relative to it (`dir_fd`),
+  so a directory swapped after startup is refused. A named destination gets the
+  same treatment for its parent directory and its target file on every write.
 
 Everything else is created without a credential: `create_human_user` never
 sends a password, `create_machine_user` creates an identity with no secret, and
@@ -283,8 +339,11 @@ credential, no Docker. It covers the gate and both write policies,
 verification (including forgery, replay, expiry, wrong instance, wrong
 arguments), MCP `tools/list` and `tools/call` in read, signed and agent modes,
 the end-to-end HTTP stack for all three, secret-sink delivery and the
-no-secret-in-response/audit/log rule (`tests/test_secret_sink.py`), fail-closed
-startup, and the read shapes sent upstream.
+no-secret-in-response/audit/log rule (`tests/test_secret_sink.py`), named
+destinations (`tests/test_secret_delivery.py`, `tests/test_secret_delivery_http.py`),
+projects and OIDC (`tests/test_projects_oidc.py`, `tests/test_projects_oidc_http.py`),
+organizations and machine credentials (`tests/test_org_machine_expansion.py`),
+fail-closed startup, and the read shapes sent upstream.
 
 ## Layout
 
@@ -298,7 +357,10 @@ servers/zitadel-ops/
     gate.py         effect classification, write policy, advertised tool set, denied operations
     approval.py     signed-approval verification (public key only; no HMAC mode)
     approval_store.py  durable, atomic single-use nonce records
-    secret_sink.py  write-once delivery of provider-created secrets
+    secret_sink.py  write-once delivery of provider-created secrets (legacy sink)
+    secret_delivery.py  named, operator-declared destination files (atomic, no-replace)
+    delivery.py     resolves a call's destination: named file, default, or legacy sink
+    errors.py       the shared OperationError / DeliveryConfigError / SecretDeliveryError
     approve_cli.py  the approver's separate CLI
     operations.py   typed tools: validation, request bodies, projections
     server.py       MCP wiring, gate-first dispatch, plan, audit
@@ -308,4 +370,5 @@ servers/zitadel-ops/
   docs/contract-sources.md
   docs/limitations.md
   docs/deployment.md
+  docs/secret-delivery.md
 ```

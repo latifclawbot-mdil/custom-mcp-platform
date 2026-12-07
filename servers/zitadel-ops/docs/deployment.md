@@ -84,8 +84,14 @@ ZITADEL_MCP_APPROVAL=agent              # or signed (see "Write policy")
 # ZITADEL_MCP_APPROVER_ISSUER=approver@<org>
 # ZITADEL_MCP_APPROVER_PUBLIC_KEY_FILE=/etc/zitadel-ops/approver.pub
 # ZITADEL_MCP_APPROVAL_STORE_DIR=/var/lib/zitadel-ops/approvals
-# optional; without it the three secret-returning tools are not advertised:
+# optional; without a sink (or a named destination) the secret-returning
+# tools are not advertised:
 ZITADEL_MCP_SECRET_SINK_DIR=/var/lib/zitadel-ops/secrets
+# optional: named destinations for consumers that read a fixed path. Each
+# name=/absolute/file; the tool names one with `destination`. See
+# docs/secret-delivery.md.
+# ZITADEL_MCP_SECRET_DESTINATIONS=m2m-billing=/var/lib/zitadel-ops/secrets/m2m-billing
+# ZITADEL_MCP_SECRET_DEFAULT_DESTINATION=m2m-billing
 ZITADEL_MCP_AUDIT_LOG=/var/log/zitadel-ops/audit.jsonl
 MCP_HTTP_AUTH_TOKEN_FILE=/run/secrets/mcp-http-token
 MCP_HTTP_ALLOWED_HOSTS=zitadel-ops,127.0.0.1
@@ -126,22 +132,37 @@ moves the decision to the caller. `zitadel_list_capabilities` reports the active
 policy. `agent` with `mode=read` is a startup error, and `agent` with a verifier
 configured is refused rather than silently ignoring the key.
 
-## Secret sink (required for the secret-returning tools)
+## Secret delivery (required for the secret-returning tools)
 
-`ZITADEL_MCP_SECRET_SINK_DIR` is the only place a provider-created secret is
-allowed to go. ZITADEL returns three credentials once and never again —
-`AddSecret`, an API application's client secret from `CreateApplication`, and a
-rotated `GenerateClientSecret`. Returning those through the MCP response would
-put a live credential in a model's context and in every transcript, so:
+A provider-created secret goes to one of two operator-configured places, never
+into a response: the **legacy sink** (`ZITADEL_MCP_SECRET_SINK_DIR`, a new file
+per issuance) or a **named destination** (`ZITADEL_MCP_SECRET_DESTINATIONS`, a
+fixed operator-declared file the consumer already reads). ZITADEL returns six
+credentials once and never again — `AddSecret`, `AddKey`, a personal access
+token, an API application's client secret from `CreateApplication`, an OIDC
+application's client secret, and a rotated `GenerateClientSecret`. Returning
+those through the MCP response would put a live credential in a model's context
+and in every transcript, so:
 
-- with **no** sink configured, `zitadel_add_machine_secret`,
-  `zitadel_create_api_application` and `zitadel_generate_application_secret` are
-  **not advertised**, and `zitadel_list_capabilities` says why. Those three are
-  `disabledTools` and nothing else is;
+- with **neither** a sink nor a destination configured, `zitadel_add_machine_secret`,
+  `zitadel_create_machine_key`, `zitadel_create_personal_access_token`,
+  `zitadel_create_api_application`, `zitadel_create_oidc_application` and
+  `zitadel_generate_application_secret` are **not advertised**, and
+  `zitadel_list_capabilities` says why (`secretDelivery.deliveryMechanism:
+  "none-disabled"`). Those six are `disabledTools` and nothing else is;
 - with a sink, the tool writes the value to a new file in that directory (mode
   `0600`, `O_EXCL`, `O_NOFOLLOW`, fsynced) and returns `secretFile`,
   `secretBytes` and `secretSha256Prefix` — never the value. A failed write is
-  reported as `secret_delivery_failed` and the value is discarded.
+  reported as `secret_delivery_failed` and the value is discarded;
+- with a named destination, the tool copies the value atomically into that file
+  (no replacement unless the call sets `replace: true`), returns the destination
+  name, the path and a fingerprint, and always reports
+  `consumerAcknowledged: false`. A destination that is not configured, already
+  occupied, or unsafe is refused **before** ZITADEL is asked to issue anything
+  (`providerCallMade: false`), so no credential is lost. A destination inside
+  `ZITADEL_MCP_SECRET_SINK_DIR` is a configuration error: keep the private spool
+  and the consumer's file in different directories. Full contract:
+  [`secret-delivery.md`](secret-delivery.md).
 
 The directory must already exist, be a real directory (not a symlink), be mode
 `0700` or stricter and owned by uid `10001` (or root). It is opened with
@@ -262,7 +283,7 @@ Outcomes: `ok`, `refused` (signed mode: no/bad/replayed approval),
 could not store it; the tool error also carries `secretMayReachStorage` and
 `providerWriteMayHaveOccurred`), `unexpected_error`.
 
-For the three secret-returning operations a `provider_error` response carries
+For the secret-returning operations a `provider_error` response carries
 `httpStatus`, `providerCode` and `providerTextWithheld: true` — never the
 provider's message, which can echo a credential issued in the same call. The
 audit line for those outcomes records the status only. In `agent` mode `approvalIssuer` and
