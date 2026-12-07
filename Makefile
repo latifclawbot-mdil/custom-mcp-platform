@@ -10,7 +10,7 @@ PY := .venv/bin/python
 LIBS := packages/mcp_http_transport/src:servers/play-console/src:servers/search-console/src
 
 .DEFAULT_GOAL := help
-.PHONY: help venv sync test test-http test-fast test-upstream test-play test-search integrity lint clean images
+.PHONY: help venv sync test test-http test-fast test-upstream test-play test-search test-unified test-gsc-unified test-play-unified test-zitadel-ops integrity lint clean images images-unified
 
 help:
 	@echo "make sync        create/refresh .venv from the pinned lock"
@@ -18,8 +18,10 @@ help:
 	@echo "make test-http   only the authenticated HTTP protocol/security tests"
 	@echo "make test-fast   unit tests only (no server subprocesses)"
 	@echo "make test-upstream  run each vendored server's own original suite"
+	@echo "make test-unified   run all new unified server suites"
 	@echo "make integrity   check the vendored trees against the committed manifest"
 	@echo "make images      build both container images (needs docker)"
+	@echo "make images-unified build three unified candidate images (needs docker)"
 	@echo "make clean       remove caches and bytecode"
 
 venv:
@@ -56,9 +58,25 @@ test-play:
 test-search:
 	cd servers/search-console && PYTHONPATH="src:../../packages/mcp_http_transport/src" ../../$(PY) -m pytest -q -p no:cacheprovider
 
+test-unified: test-gsc-unified test-play-unified test-zitadel-ops
+
+test-gsc-unified:
+	cd servers/gsc-unified && PYTHONPATH="src:../../packages/mcp_http_transport/src" "$(abspath $(PY))" -m pytest tests -q -p no:cacheprovider
+
+test-play-unified:
+	cd servers/play-unified && PYTHONPATH="src:../../packages/mcp_http_transport/src" "$(abspath $(PY))" -m pytest tests -q -p no:cacheprovider
+
+test-zitadel-ops:
+	cd servers/zitadel-ops && PYTHONPATH="src:tests:../../packages/mcp_http_transport/src" "$(abspath $(PY))" -m pytest tests -q -p no:cacheprovider -W error
+
 images:
 	docker build -f deploy/Dockerfile.play-console -t custom-mcp/play-console:local .
 	docker build -f deploy/Dockerfile.search-console -t custom-mcp/search-console:local .
+
+images-unified:
+	docker build -f deploy/Dockerfile.gsc-unified -t custom-mcp/gsc-unified:local .
+	docker build -f deploy/Dockerfile.play-unified -t custom-mcp/play-unified:local .
+	docker build -f deploy/Dockerfile.zitadel-ops -t custom-mcp/zitadel-ops:local .
 
 clean:
 	find . -path ./.venv -prune -o -name '__pycache__' -type d -print -exec rm -rf {} +

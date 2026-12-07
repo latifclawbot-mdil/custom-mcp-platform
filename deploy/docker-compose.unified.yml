@@ -1,0 +1,93 @@
+# Private side-by-side deployment; no host ports, no secrets in source.
+services:
+  gsc-unified-mcp:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.gsc-unified
+    image: custom-mcp/gsc-unified:sha-64237895d8c42ffdda92d7f5f4a5668b83332034
+    restart: unless-stopped
+    expose: ["8080"]
+    environment:
+      MCP_HTTP_HOST: "0.0.0.0"
+      MCP_HTTP_PORT: "8080"
+      MCP_HTTP_PATH: "/mcp"
+      MCP_HTTP_ALLOWED_HOSTS: "gsc-unified-mcp,127.0.0.1"
+      MCP_HTTP_AUTH_TOKEN_FILE: "/run/secrets/gsc_unified_mcp_token"
+      GSC_ALLOWED_SITES: "${GSC_ALLOWED_SITES:?set exact readable Search Console properties}"
+      GSC_WRITE_ALLOWED_SITES: "${GSC_WRITE_ALLOWED_SITES:?set exact writable Search Console properties}"
+      GOOGLE_APPLICATION_CREDENTIALS: "/run/secrets/gsc_read_service_account.json"
+      GSC_WRITE_SERVICE_ACCOUNT_FILE: "/run/secrets/gsc_write_service_account.json"
+    secrets:
+      - gsc_unified_mcp_token
+      - gsc_read_service_account.json
+      - gsc_write_service_account.json
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=8m"]
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    user: "10001:10001"
+    networks:
+      coolify:
+        aliases: ["gsc-unified-mcp"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket,sys; s=socket.socket(); s.settimeout(3); sys.exit(0 if s.connect_ex(('127.0.0.1',8080))==0 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+  play-unified-mcp:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.play-unified
+    image: custom-mcp/play-unified:sha-64237895d8c42ffdda92d7f5f4a5668b83332034
+    restart: unless-stopped
+    expose: ["8080"]
+    environment:
+      MCP_HTTP_HOST: "0.0.0.0"
+      MCP_HTTP_PORT: "8080"
+      MCP_HTTP_PATH: "/mcp"
+      MCP_HTTP_ALLOWED_HOSTS: "play-unified-mcp,127.0.0.1"
+      MCP_HTTP_AUTH_TOKEN_FILE: "/run/secrets/play_unified_mcp_token"
+      PLAY_UNIFIED_READ_PACKAGES: "${PLAY_UNIFIED_READ_PACKAGES:?set exact readable packages}"
+      PLAY_UNIFIED_WRITE_PACKAGES: "${PLAY_UNIFIED_WRITE_PACKAGES?set exact writable packages; may be empty}"
+      PLAY_UNIFIED_CREDENTIALS_FILE: "/run/secrets/play_service_account.json"
+      PLAY_UNIFIED_ENABLE_RELEASE_GATE: "false"
+      PLAY_UNIFIED_ENABLE_ARTIFACT_UPLOAD: "false"
+    secrets:
+      - play_unified_mcp_token
+      - play_service_account.json
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=8m"]
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    user: "10001:10001"
+    networks:
+      coolify:
+        aliases: ["play-unified-mcp"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket,sys; s=socket.socket(); s.settimeout(3); sys.exit(0 if s.connect_ex(('127.0.0.1',8080))==0 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+networks:
+  coolify:
+    external: true
+    name: coolify
+secrets:
+  gsc_unified_mcp_token:
+    file: "${GSC_UNIFIED_MCP_TOKEN_FILE:?set private endpoint bearer file}"
+  play_unified_mcp_token:
+    file: "${PLAY_UNIFIED_MCP_TOKEN_FILE:?set private endpoint bearer file}"
+  gsc_read_service_account.json:
+    file: "${GSC_READ_SERVICE_ACCOUNT_FILE:?set existing read service-account JSON file}"
+  gsc_write_service_account.json:
+    file: "${GSC_WRITE_SERVICE_ACCOUNT_FILE:?set existing write service-account JSON file}"
+  play_service_account.json:
+    file: "${PLAY_SERVICE_ACCOUNT_FILE:?set existing Play service-account JSON file}"

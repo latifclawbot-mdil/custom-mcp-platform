@@ -1,0 +1,124 @@
+# ZITADEL MCP: separate private service; do not expose host ports.
+#
+# WRITE POSTURE (agent-directed)
+# ------------------------------
+# The operator of this deployment has authorised agent-directed writes:
+# ZITADEL_MCP_MODE=apply with ZITADEL_MCP_APPROVAL=agent means a write tool
+# executes on the first call, with no signature and no approver in the loop. The
+# controls that remain are the gateway's tool allow-list, the service account's
+# ZITADEL permissions, and the audit log, which records one JSON line per write
+# attempt. Neither value is defaulted by the server (``apply`` alone stays
+# ``signed``); they are named explicitly here so the posture is a reviewed line
+# in this file, not a side effect of an absent variable.
+#
+# NO approval replay store is configured, and none is needed: the replay store
+# is required only for ``approval=signed``. Do not add one for ``agent``; the
+# server refuses ``agent`` with a verifier configured.
+#
+# LiteLLM governs which keys can reach the server and its tools. Writes do not
+# remove administrators unless an agent explicitly calls the relevant operation.
+#
+# Volume initialisation (run once, after the first `up`, before any write)
+# -----------------------------------------------------------------------
+# A named volume is initialised from the image's directory *if* the image defines
+# one. This image does not define /var/lib/zitadel-ops/secrets or
+# /var/log/zitadel-ops, so on first use Docker materialises each mounted path
+# root:root 0755 and the sink's 0700 / uid-10001 check refuses to start. Neither
+# container can fix that itself under `read_only` + `cap_drop: [ALL]` + uid
+# 10001, so the operator does it once, on the host, against the volumes only:
+#
+#   docker volume create zitadel-ops-secrets
+#   docker volume create zitadel-ops-audit
+#   docker run --rm --user 0:0 --entrypoint /bin/sh \
+#     -v zitadel-ops-secrets:/s -v zitadel-ops-audit:/a custom-mcp/zitadel-ops:local \
+#     -c 'mkdir -p /s /a && chown 10001:10001 /s /a && chmod 0700 /s /a'
+#
+# Then `docker compose -f deploy/docker-compose.zitadel.yml up -d` restarts into
+# a sink that passes its startup check. Verify with:
+#
+#   docker run --rm -v zitadel-ops-secrets:/s --entrypoint /bin/sh \
+#     custom-mcp/zitadel-ops:local -c 'stat -c "%u:%g %a" /s'
+#   # expect: 10001:10001 700
+#
+# The one-time root container touches only these two volumes; it does not run
+# the server, join a network, or hold a secret.
+name: custom-mcp-zitadel
+
+services:
+  zitadel-ops-mcp:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.zitadel-ops
+    image: custom-mcp/zitadel-ops:local
+    restart: unless-stopped
+    expose: ["8080"]
+    environment:
+      MCP_HTTP_HOST: "0.0.0.0"
+      MCP_HTTP_PORT: "8080"
+      MCP_HTTP_PATH: "/mcp"
+      MCP_HTTP_ALLOWED_HOSTS: "zitadel-ops-mcp,127.0.0.1"
+      MCP_HTTP_AUTH_TOKEN_FILE: "/run/secrets/zitadel_mcp_token"
+      ZITADEL_BASE_URL: "${ZITADEL_BASE_URL:?set the ZITADEL issuer}"
+      ZITADEL_SERVICE_USER_ID: "${ZITADEL_SERVICE_USER_ID:-}"
+      ZITADEL_AUTH_METHOD: "client_credentials"
+      ZITADEL_CLIENT_CREDENTIALS_FILE: "/run/secrets/zitadel_client_credentials.json"
+      # Agent-directed writes: see the header. Both are literal, not
+      # interpolated, so a stray env file cannot quietly downgrade or flip them.
+      ZITADEL_MCP_MODE: "apply"
+      ZITADEL_MCP_APPROVAL: "agent"
+      # Durable secret sink. The server writes provider-created secrets here and
+      # returns only a path + fingerprint. The sink must be an absolute real
+      # directory (not a symlink), mode 0700, owned by uid 10001 — checked with
+      # fstat at startup and again on every delivery, so a volume that already
+      # existed with another owner or mode fails closed at boot.
+      ZITADEL_MCP_SECRET_SINK_DIR: "/var/lib/zitadel-ops/secrets"
+      # Audit log. The rootfs is read-only, so this path must live on its own
+      # writable volume; /tmp is tmpfs and would lose the record on restart.
+      ZITADEL_MCP_AUDIT_LOG: "/var/log/zitadel-ops/audit.jsonl"
+    secrets:
+      - zitadel_mcp_token
+      - zitadel_client_credentials.json
+    volumes:
+      # Named volumes, not host paths. A host bind mount arrives with the host
+      # directory's *host* owner and mode (compose does not chown a bind mount),
+      # so a root-owned 0755 directory outside the repo would fail the sink's
+      # 0700/uid-10001 check at every start. A named volume is initialised from
+      # the image's directory when the image defines one with the right
+      # ownership; because it does not yet, initialise it once after first up
+      # (see "Volume initialisation" below — the commands are in the test file
+      # and docs/deployment.md). To publish the sink for an external consumer,
+      # mount the same volume read-write into that consumer only; do not make it
+      # a shared host directory.
+      - zitadel-secrets:/var/lib/zitadel-ops/secrets
+      - zitadel-audit:/var/log/zitadel-ops
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=8m"]
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    user: "10001:10001"
+    networks:
+      coolify:
+        aliases: ["zitadel-ops-mcp"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket,sys; s=socket.socket(); s.settimeout(3); sys.exit(0 if s.connect_ex(('127.0.0.1',8080))==0 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+networks:
+  coolify:
+    external: true
+    name: coolify
+volumes:
+  zitadel-secrets:
+    name: zitadel-ops-secrets
+  zitadel-audit:
+    name: zitadel-ops-audit
+secrets:
+  zitadel_mcp_token:
+    file: "${ZITADEL_MCP_TOKEN_FILE:?set private MCP endpoint token file}"
+  zitadel_client_credentials.json:
+    file: "${ZITADEL_CLIENT_CREDENTIALS_HOST_FILE:?set dedicated client credentials file}"

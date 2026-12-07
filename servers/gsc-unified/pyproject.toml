@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gsc-unified-mcp"
+version = "0.1.0"
+description = "One Google Search Console MCP server exposing four read tools and four write tools"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+  "mcp==2.3.0",
+  "google-auth==2.55.1",
+  "requests==2.32.5",
+  # The shared authenticated HTTP transport. Declared so an install fails
+  # loudly rather than silently omitting the HTTP entry point.
+  "mcp-http-transport",
+]
+
+[project.optional-dependencies]
+test = [
+  "pytest==8.4.2",
+  "pytest-asyncio==1.1.0",
+  "pytest-timeout==2.4.0",
+  "httpx==0.28.1",
+  "uvicorn==0.54.0",
+]
+
+[project.scripts]
+gsc-unified = "gsc_unified.__main__:main"
+gsc-unified-http = "gsc_unified.http_main:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.uv.sources]
+mcp-http-transport = { path = "../../packages/mcp_http_transport", editable = true }
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+timeout = 180
+filterwarnings = [
+  "error",
+  "default::DeprecationWarning:mcp.*",
+]
